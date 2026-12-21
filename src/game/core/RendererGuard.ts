@@ -61,11 +61,18 @@ export function createConfiguredRenderer(
   return renderer;
 }
 
+export function isMobileViewportOrTouch(): boolean {
+  if (typeof window === 'undefined') return false;
+  const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+  return coarse || Math.min(window.innerWidth, window.innerHeight) <= 768;
+}
+
 export function getTargetPixelRatio(isSoftwareGl: boolean, quality: GraphicsQuality): number {
   if (isSoftwareGl) return 1;
   const dpr = window.devicePixelRatio || 1;
+  const mobile = isMobileViewportOrTouch();
   if (quality === 'low') return 1;
-  if (quality === 'medium') return Math.min(dpr, 1.35);
-  if (quality === 'high') return Math.min(dpr, 1.75);
-  return Math.min(dpr, 2);
+  if (quality === 'medium') return Math.min(dpr, mobile ? 1.2 : 1.35);
+  if (quality === 'high') return Math.min(dpr, mobile ? 1.5 : 1.75);
+  return Math.min(dpr, mobile ? 1.75 : 2);
 }

@@ -4,9 +4,15 @@ import fs from 'fs';
 import path from 'path';
 import { defineConfig } from 'vite';
 
-export default defineConfig(() => {
+export default defineConfig(({ command }) => {
+  const basePath =
+    process.env.VITE_BASE_PATH ??
+    (command === 'build' && process.env.GITHUB_ACTIONS === 'true'
+      ? '/b-b-water-polo/'
+      : '/');
+
   return {
-    base: '/b-b-water-polo/',
+    base: basePath,
 
     plugins: [
       react(),

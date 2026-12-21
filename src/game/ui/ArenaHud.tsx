@@ -1,27 +1,28 @@
 import { useEffect, useState } from 'react';
 import {
-  ArrowDown,
   ArrowLeft,
-  ArrowRight,
-  ArrowUp,
   ChevronDown,
   ChevronUp,
   Gamepad2,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   Settings,
   Sun,
 } from 'lucide-react';
 import { CAMERA_PRESET_LIST } from '../camera/CameraController';
-import type { CameraPresetId, LightingPreset } from '../config/SettingsConfig';
+import type { CameraPresetId, GameSettings, LightingPreset } from '../config/SettingsConfig';
 import type { TouchInputState } from '../player/PlayerController';
 import type { SwimState } from '../player/SwimmingPhysics';
 import type { BallHudStatus, MatchHudStatus } from '../scene/ArenaScene';
 import { MATCH_STATE_LABELS, TEAM_DISPLAY_NAMES } from '../match/MatchFlow';
 import { BrandLogo } from './BrandLogo';
+import { MobileTouchControls } from './MobileTouchControls';
 
 interface ArenaHudProps {
+  settings: GameSettings;
+  settingsOpen: boolean;
   activePreset: CameraPresetId;
   lightingPreset: LightingPreset;
   swimState: SwimState;
@@ -40,6 +41,7 @@ interface ArenaHudProps {
   onPassBall: () => void;
   onDropBall: () => void;
   onStealBall: () => void;
+  onSwitchPlayer: () => void;
   onTogglePause: () => void;
 }
 
@@ -64,6 +66,8 @@ function formatClock(seconds: number): string {
 }
 
 export function ArenaHud({
+  settings,
+  settingsOpen,
   activePreset,
   lightingPreset,
   swimState,
@@ -82,24 +86,48 @@ export function ArenaHud({
   onPassBall,
   onDropBall,
   onStealBall,
+  onSwitchPlayer,
   onTogglePause,
 }: ArenaHudProps) {
-  const [dockExpanded, setDockExpanded] = useState(true);
-  const [touchVisible, setTouchVisible] = useState(() =>
-    typeof window !== 'undefined' ? window.matchMedia('(pointer: coarse)').matches : false,
+  const [dockExpanded, setDockExpanded] = useState(() =>
+    typeof window !== 'undefined' ? window.innerHeight >= 520 : true,
   );
-  const [touchState, setTouchState] = useState<TouchInputState>({ forward: 0, turn: 0, tread: false });
+  const [isCoarseDevice, setIsCoarseDevice] = useState(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0
+      : false,
+  );
+  const [touchOverride, setTouchOverride] = useState<boolean | null>(null);
 
-  const updateTouch = (patch: Partial<TouchInputState>) => {
-    setTouchState((prev) => {
-      const next = { ...prev, ...patch };
-      onTouchInput(next);
-      return next;
-    });
-  };
+  // Sync coarse pointer detection across hybrid laptops/tablets
+  useEffect(() => {
+    const mq = window.matchMedia('(pointer: coarse)');
+    const sync = () => {
+      setIsCoarseDevice(mq.matches || navigator.maxTouchPoints > 0);
+    };
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+
+  // Reset dock override whenever user explicitly picks a Touch Visibility mode in Settings
+  useEffect(() => {
+    setTouchOverride(null);
+  }, [settings.controls.touchVisibility]);
+
+  const defaultTouchVisible =
+    settings.controls.touchVisibility === 'always'
+      ? true
+      : settings.controls.touchVisibility === 'off'
+        ? false
+        : isCoarseDevice;
+  const touchVisible = touchOverride ?? defaultTouchVisible;
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (settingsOpen || matchStatus.state === 'MATCH_ENDED') {
+        return;
+      }
       if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
         return;
       }
@@ -120,48 +148,55 @@ export function ArenaHud({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onResetCamera, onReturnToMenu, onSelectPreset, onTogglePause]);
-
-  const touchBtnBase =
-    'flex items-center justify-center rounded-lg bg-[#08131f]/88 border border-slate-500/35 text-slate-100 active:bg-[#0ea5e9] active:text-[#04101a] select-none touch-none transition-colors cursor-pointer';
+  }, [matchStatus.state, onResetCamera, onReturnToMenu, onSelectPreset, onTogglePause, settingsOpen]);
 
   return (
-    <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between p-2.5 sm:p-5">
-      {/* Top bar: compact Menu left, broadcast match strip center, quiet swim/ball state right */}
+    <div
+      className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between"
+      style={{
+        paddingTop: 'max(0.5rem, var(--safe-top))',
+        paddingRight: 'max(0.5rem, var(--safe-right))',
+        paddingBottom: 'max(0.5rem, var(--safe-bottom))',
+        paddingLeft: 'max(0.5rem, var(--safe-left))',
+      }}
+    >
+      {/* Top bar: compact Menu left, broadcast match strip center, active athlete + ball state right */}
       <div className="flex flex-col items-center gap-1.5 sm:gap-2">
-        <div className="w-full flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3">
-          <div className="flex items-center gap-2 sm:gap-3 px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-lg bg-[#08131f]/90 border border-slate-500/30 pointer-events-auto shrink-0">
-            <BrandLogo compact />
-            <span className="h-5 w-px bg-slate-600/50 hidden sm:inline-block" aria-hidden="true" />
+        <div className="w-full flex flex-wrap sm:flex-nowrap items-center justify-between gap-1.5 sm:gap-3">
+          <div className="flex items-center gap-2 sm:gap-3 px-2.5 sm:px-3.5 py-1 sm:py-1.5 rounded-lg bg-[#08131f]/90 border border-slate-500/30 pointer-events-auto shrink-0">
+            <div className="hidden md:block">
+              <BrandLogo compact />
+            </div>
+            <span className="h-5 w-px bg-slate-600/50 hidden md:inline-block" aria-hidden="true" />
             <button
               type="button"
               onClick={onReturnToMenu}
-              className="flex items-center gap-1.5 text-xs font-semibold text-slate-200 hover:text-sky-300 transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[32px]"
+              className="flex items-center gap-1.5 text-xs font-semibold text-slate-200 hover:text-sky-300 transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[36px] px-1"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Menu</span>
             </button>
           </div>
 
-          {/* Professional Broadcast Scoreboard: Team A Score | Q# Timer & Status | Team B Score */}
-          <div className="flex flex-col items-center gap-1 pointer-events-none">
+          {/* Broadcast Scoreboard */}
+          <div className="flex flex-col items-center gap-1 pointer-events-none mx-auto">
             <div
               className="flex items-stretch rounded-lg bg-[#08131f]/95 border border-slate-500/40 overflow-hidden shadow-lg"
               aria-label="Match scoreboard"
             >
               {/* Home Team */}
               <div
-                className={`flex items-center gap-2 px-2.5 sm:px-3.5 py-1.5 border-b-2 transition-colors ${
+                className={`flex items-center gap-1.5 sm:gap-2 px-2 sm:px-3.5 py-1 sm:py-1.5 border-b-2 transition-colors ${
                   matchStatus.possession === 'home'
                     ? 'border-sky-400 bg-sky-500/20 text-white'
                     : 'border-transparent text-slate-200'
                 }`}
               >
-                <span className="w-2.5 h-2.5 rounded-sm bg-sky-500 shrink-0" aria-hidden="true" />
-                <span className="hidden sm:inline text-xs font-bold tracking-wide">{TEAM_DISPLAY_NAMES.home}</span>
-                <span className="sm:hidden text-xs font-bold tracking-wide">HOME</span>
+                <span className="w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-sm bg-sky-500 shrink-0" aria-hidden="true" />
+                <span className="hidden md:inline text-xs font-bold tracking-wide">{TEAM_DISPLAY_NAMES.home}</span>
+                <span className="md:hidden text-[11px] font-bold tracking-wide">HOME</span>
                 <span
-                  className="ml-1 text-lg sm:text-xl font-extrabold leading-none tabular-nums text-white"
+                  className="ml-0.5 sm:ml-1 text-base sm:text-xl font-extrabold leading-none tabular-nums text-white"
                   style={{ fontFamily: 'var(--font-display)' }}
                 >
                   {matchStatus.scoreHome}
@@ -169,8 +204,8 @@ export function ArenaHud({
               </div>
 
               {/* Quarter & Live Match Clock */}
-              <div className="flex flex-col items-center justify-center px-3 sm:px-4 py-1 bg-slate-900 border-x border-slate-700/80 min-w-[78px]">
-                <span className="text-[10px] font-bold tracking-[0.16em] text-sky-300 leading-none">
+              <div className="flex flex-col items-center justify-center px-2.5 sm:px-4 py-0.5 sm:py-1 bg-slate-900 border-x border-slate-700/80 min-w-[64px] sm:min-w-[78px]">
+                <span className="text-[9px] sm:text-[10px] font-bold tracking-[0.16em] text-sky-300 leading-none">
                   Q{matchStatus.period}
                 </span>
                 <span
@@ -183,21 +218,21 @@ export function ArenaHud({
 
               {/* Away Team */}
               <div
-                className={`flex items-center gap-2 px-2.5 sm:px-3.5 py-1.5 border-b-2 transition-colors ${
+                className={`flex items-center gap-1.5 sm:gap-2 px-2 sm:px-3.5 py-1 sm:py-1.5 border-b-2 transition-colors ${
                   matchStatus.possession === 'away'
                     ? 'border-rose-400 bg-rose-500/20 text-white'
                     : 'border-transparent text-slate-200'
                 }`}
               >
                 <span
-                  className="mr-1 text-lg sm:text-xl font-extrabold leading-none tabular-nums text-white"
+                  className="mr-0.5 sm:mr-1 text-base sm:text-xl font-extrabold leading-none tabular-nums text-white"
                   style={{ fontFamily: 'var(--font-display)' }}
                 >
                   {matchStatus.scoreAway}
                 </span>
-                <span className="hidden sm:inline text-xs font-bold tracking-wide">{TEAM_DISPLAY_NAMES.away}</span>
-                <span className="sm:hidden text-xs font-bold tracking-wide">AWAY</span>
-                <span className="w-2.5 h-2.5 rounded-sm bg-rose-500 shrink-0" aria-hidden="true" />
+                <span className="hidden md:inline text-xs font-bold tracking-wide">{TEAM_DISPLAY_NAMES.away}</span>
+                <span className="md:hidden text-[11px] font-bold tracking-wide">AWAY</span>
+                <span className="w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-sm bg-rose-500 shrink-0" aria-hidden="true" />
               </div>
             </div>
 
@@ -206,10 +241,11 @@ export function ArenaHud({
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 px-3 py-1.5 rounded-lg bg-[#08131f]/86 border border-slate-600/25 text-xs text-slate-300 pointer-events-none">
-            <span className="text-slate-400 hidden sm:inline">7v7 · 3-3</span>
+          {/* Active Athlete & Ball Status */}
+          <div className="flex items-center gap-1.5 sm:gap-2.5 px-2 sm:px-3 py-1 sm:py-1.5 rounded-lg bg-[#08131f]/86 border border-slate-600/25 text-[11px] sm:text-xs text-slate-300 pointer-events-none shrink-0">
+            <span className="font-mono font-bold text-amber-300">{ballStatus.activePlayerLabel}</span>
             <span className="hidden sm:inline" aria-hidden="true">·</span>
-            <span className="font-semibold text-sky-300">{SWIM_STATE_LABELS[swimState]}</span>
+            <span className="hidden sm:inline font-semibold text-sky-300">{SWIM_STATE_LABELS[swimState]}</span>
             <span aria-hidden="true">·</span>
             <span
               className={
@@ -225,32 +261,32 @@ export function ArenaHud({
               }
             >
               {ballStatus.mode === 'charging'
-                ? `Charging ${Math.round(ballStatus.shotCharge * 100)}%`
+                ? `Charge ${Math.round(ballStatus.shotCharge * 100)}%`
                 : ballStatus.stealFeedback
                   ? ballStatus.stealFeedback
                   : ballStatus.mode === 'holding'
-                    ? 'Holding Ball'
+                    ? 'Holding'
                     : ballStatus.mode === 'pickup'
-                      ? 'Picking Up'
+                      ? 'Pickup'
                       : ballStatus.mode === 'shooting'
                         ? 'Shooting'
                         : ballStatus.mode === 'passing'
                           ? 'Passing'
                           : ballStatus.canSteal
-                            ? 'Press F · Steal'
+                            ? 'Steal (F)'
                             : ballStatus.carrierLabel
                               ? `${ballStatus.carrierLabel} Ball`
                               : ballStatus.canPickup
-                                ? 'Ball Ready · E'
-                                : 'Ball Loose'}
+                                ? 'Pickup (E)'
+                                : 'Loose'}
             </span>
           </div>
         </div>
 
-        {/* Prominent GOAL! Announcement Banner (upper-center, clear of lower pool) */}
+        {/* Prominent GOAL! Announcement Banner */}
         {matchStatus.goalBannerActive && matchStatus.lastScoringTeam && (
           <div
-            className={`px-6 py-3 rounded-xl border-2 text-center shadow-2xl pointer-events-none ${
+            className={`px-6 py-2.5 sm:py-3 rounded-xl border-2 text-center shadow-2xl pointer-events-none ${
               matchStatus.lastScoringTeam === 'home'
                 ? 'bg-[#06182c]/95 border-sky-400'
                 : 'bg-[#2a0b12]/95 border-rose-400'
@@ -259,12 +295,12 @@ export function ArenaHud({
             aria-live="assertive"
           >
             <div
-              className="text-3xl sm:text-4xl font-extrabold tracking-[0.18em] text-amber-300 leading-none"
+              className="text-2xl sm:text-4xl font-extrabold tracking-[0.18em] text-amber-300 leading-none"
               style={{ fontFamily: 'var(--font-display)' }}
             >
               GOAL!
             </div>
-            <div className="mt-1.5 text-xs sm:text-sm font-bold tracking-wider text-white">
+            <div className="mt-1 text-xs sm:text-sm font-bold tracking-wider text-white">
               {TEAM_DISPLAY_NAMES[matchStatus.lastScoringTeam]}
               {matchStatus.lastScorerLabel ? ` · ${matchStatus.lastScorerLabel}` : ''}
             </div>
@@ -274,7 +310,7 @@ export function ArenaHud({
           </div>
         )}
 
-        {/* Non-blocking Referee Foul Call Banner (upper edge, match continues normally) */}
+        {/* Non-blocking Referee Foul Call Banner */}
         {!matchStatus.goalBannerActive && matchStatus.foulCallActive && (
           <div
             className="px-4 py-1.5 rounded-lg bg-[#2a1707]/94 border border-amber-400/70 text-center shadow-lg pointer-events-none"
@@ -290,11 +326,11 @@ export function ArenaHud({
           </div>
         )}
 
-        {/* Compact Kickoff Countdown Banner (upper edge, never blocks pool center) */}
+        {/* Compact Kickoff Countdown Banner */}
         {!matchStatus.goalBannerActive && !matchStatus.foulCallActive && matchStatus.countdown !== null && (
           <div className="px-4 py-1.5 rounded-lg bg-[#08131f]/92 border border-amber-400/50 text-center pointer-events-none">
             <span
-              className="text-lg font-extrabold tracking-[0.14em] text-amber-300 tabular-nums"
+              className="text-base sm:text-lg font-extrabold tracking-[0.14em] text-amber-300 tabular-nums"
               style={{ fontFamily: 'var(--font-display)' }}
             >
               {matchStatus.countdown === 0 ? 'KICKOFF!' : `SET · ${matchStatus.countdown}`}
@@ -303,8 +339,25 @@ export function ArenaHud({
         )}
       </div>
 
-      {/* Bottom section: charged-shot power meter, optional touch pad, and collapsible dock */}
-      <div className="relative flex flex-col items-center pointer-events-none">
+      {/* Customizable Multi-Touch Mobile Overlay */}
+      {touchVisible && !settingsOpen && matchStatus.state !== 'MATCH_ENDED' && (
+        <MobileTouchControls
+          controls={settings.controls}
+          ballStatus={ballStatus}
+          onTouchInput={onTouchInput}
+          onPickupBall={onPickupBall}
+          onStartChargeShot={onStartChargeShot}
+          onReleaseChargeShot={onReleaseChargeShot}
+          onCancelChargeShot={onCancelChargeShot}
+          onPassBall={onPassBall}
+          onDropBall={onDropBall}
+          onStealBall={onStealBall}
+          onSwitchPlayer={onSwitchPlayer}
+        />
+      )}
+
+      {/* Bottom section: charged-shot power meter and collapsible dock */}
+      <div className="relative z-30 flex flex-col items-center pointer-events-none">
         {ballStatus.mode === 'charging' && (() => {
           const pct = Math.round(Math.min(1, Math.max(0, ballStatus.shotCharge)) * 100);
           const barColor =
@@ -349,7 +402,6 @@ export function ArenaHud({
                   className={`h-full ${barColor} rounded-full`}
                   style={{ width: `${pct}%` }}
                 />
-                {/* Crisp static 25% / 50% / 75% power tier markers */}
                 <span className="absolute inset-y-0 left-1/4 w-px bg-slate-950/75" aria-hidden="true" />
                 <span className="absolute inset-y-0 left-1/2 w-px bg-slate-950/75" aria-hidden="true" />
                 <span className="absolute inset-y-0 left-3/4 w-px bg-slate-950/75" aria-hidden="true" />
@@ -357,162 +409,11 @@ export function ArenaHud({
             </div>
           );
         })()}
-        {touchVisible && (
-          <div className="w-full flex items-end justify-between mb-3 px-1 pointer-events-none">
-            {/* Turn & Forward/Back touch cluster */}
-            <div className="grid grid-cols-3 gap-1.5 pointer-events-auto">
-              <div />
-              <button
-                type="button"
-                className={`${touchBtnBase} w-12 h-12`}
-                aria-label="Swim forward"
-                onPointerDown={() => updateTouch({ forward: 1, tread: false })}
-                onPointerUp={() => updateTouch({ forward: 0 })}
-                onPointerLeave={() => updateTouch({ forward: 0 })}
-                onPointerCancel={() => updateTouch({ forward: 0 })}
-              >
-                <ArrowUp className="w-5 h-5" />
-              </button>
-              <div />
-              <button
-                type="button"
-                className={`${touchBtnBase} w-12 h-12`}
-                aria-label="Turn left"
-                onPointerDown={() => updateTouch({ turn: 1, tread: false })}
-                onPointerUp={() => updateTouch({ turn: 0 })}
-                onPointerLeave={() => updateTouch({ turn: 0 })}
-                onPointerCancel={() => updateTouch({ turn: 0 })}
-              >
-                <ArrowLeft className="w-5 h-5" />
-              </button>
-              <button
-                type="button"
-                className={`${touchBtnBase} w-12 h-12`}
-                aria-label="Swim backward"
-                onPointerDown={() => updateTouch({ forward: -1, tread: false })}
-                onPointerUp={() => updateTouch({ forward: 0 })}
-                onPointerLeave={() => updateTouch({ forward: 0 })}
-                onPointerCancel={() => updateTouch({ forward: 0 })}
-              >
-                <ArrowDown className="w-5 h-5" />
-              </button>
-              <button
-                type="button"
-                className={`${touchBtnBase} w-12 h-12`}
-                aria-label="Turn right"
-                onPointerDown={() => updateTouch({ turn: -1, tread: false })}
-                onPointerUp={() => updateTouch({ turn: 0 })}
-                onPointerLeave={() => updateTouch({ turn: 0 })}
-                onPointerCancel={() => updateTouch({ turn: 0 })}
-              >
-                <ArrowRight className="w-5 h-5" />
-              </button>
-            </div>
-
-            {/* Ball & Treading water action buttons */}
-            <div className="flex flex-col items-end gap-2 pointer-events-auto">
-              {ballStatus.mode === 'holding' || ballStatus.mode === 'charging' ? (
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    className={`${touchBtnBase} px-4 h-11 text-xs font-bold tracking-wider ${
-                      ballStatus.mode === 'charging'
-                        ? 'bg-amber-500 border-amber-300 text-[#04101a]'
-                        : 'border-amber-400/50 text-amber-200'
-                    }`}
-                    onPointerDown={(e) => {
-                      e.preventDefault();
-                      try {
-                        e.currentTarget.setPointerCapture(e.pointerId);
-                      } catch {
-                        // Ignore capture errors
-                      }
-                      onStartChargeShot();
-                    }}
-                    onPointerUp={(e) => {
-                      e.preventDefault();
-                      onReleaseChargeShot();
-                    }}
-                    onPointerCancel={onCancelChargeShot}
-                  >
-                    {ballStatus.mode === 'charging'
-                      ? `${Math.round(ballStatus.shotCharge * 100)}%`
-                      : 'HOLD SHOOT'}
-                  </button>
-                  <button
-                    type="button"
-                    className={`${touchBtnBase} px-4 h-11 text-xs font-bold tracking-wider border-sky-400/50 text-sky-200`}
-                    onClick={onPassBall}
-                  >
-                    PASS
-                  </button>
-                  <button
-                    type="button"
-                    className={`${touchBtnBase} px-3.5 h-11 text-xs font-bold tracking-wider text-slate-300`}
-                    onClick={onDropBall}
-                  >
-                    DROP
-                  </button>
-                </div>
-              ) : ballStatus.possession === 'away' ? (
-                (() => {
-                  const isStealActive =
-                    ballStatus.stealState === 'STEAL_APPROACH' ||
-                    ballStatus.stealState === 'STEAL_JUMP' ||
-                    ballStatus.stealState === 'STEAL_ARM_EXTENSION' ||
-                    ballStatus.stealState === 'STEAL_CONTACT';
-                  return (
-                    <button
-                      type="button"
-                      disabled={!ballStatus.canSteal && !isStealActive}
-                      className={`${touchBtnBase} px-4 h-11 text-xs font-bold tracking-wider ${
-                        isStealActive
-                          ? 'bg-amber-500 border-amber-300 text-[#04101a]'
-                          : ballStatus.canSteal
-                            ? 'border-amber-400/70 text-amber-200'
-                            : 'border-slate-500/40 text-slate-400 opacity-50 cursor-not-allowed'
-                      }`}
-                      onClick={onStealBall}
-                    >
-                      {isStealActive ? 'STEALING' : 'STEAL'}
-                    </button>
-                  );
-                })()
-              ) : (
-                <button
-                  type="button"
-                  disabled={!ballStatus.canPickup || ballStatus.mode !== 'loose'}
-                  className={`${touchBtnBase} px-4 h-11 text-xs font-bold tracking-wider ${
-                    ballStatus.canPickup && ballStatus.mode === 'loose'
-                      ? 'border-emerald-400/60 text-emerald-200'
-                      : 'opacity-40 cursor-not-allowed'
-                  }`}
-                  onClick={onPickupBall}
-                >
-                  PICKUP
-                </button>
-              )}
-
-              <button
-                type="button"
-                className={`${touchBtnBase} px-5 h-12 text-xs font-bold tracking-wider ${
-                  touchState.tread ? 'bg-[#0ea5e9] text-[#04101a]' : ''
-                }`}
-                onPointerDown={() => updateTouch({ tread: true, forward: 0, turn: 0 })}
-                onPointerUp={() => updateTouch({ tread: false })}
-                onPointerLeave={() => updateTouch({ tread: false })}
-                onPointerCancel={() => updateTouch({ tread: false })}
-              >
-                TREAD
-              </button>
-            </div>
-          </div>
-        )}
 
         <button
           type="button"
           onClick={() => setDockExpanded((prev) => !prev)}
-          className="pointer-events-auto flex items-center gap-1.5 px-3.5 py-1.5 rounded-t-lg bg-[#08131f]/92 border border-b-0 border-slate-500/30 text-[11px] font-medium tracking-wide text-slate-300 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+          className="pointer-events-auto flex items-center gap-1.5 px-3.5 py-1.5 rounded-t-lg bg-[#08131f]/92 border border-b-0 border-slate-500/30 text-[11px] font-medium tracking-wide text-slate-300 hover:text-white transition-colors cursor-pointer whitespace-nowrap min-h-[34px]"
           aria-expanded={dockExpanded}
         >
           {dockExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
@@ -521,12 +422,12 @@ export function ArenaHud({
 
         {dockExpanded && (
           <div
-            className="pointer-events-auto flex flex-wrap items-center justify-center gap-2 px-3 py-2.5 rounded-xl bg-[#08131f]/92 border border-slate-500/30 shadow-2xl max-w-[min(980px,96vw)]"
+            className="bb-scroll-x pointer-events-auto flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-2 rounded-xl bg-[#08131f]/92 border border-slate-500/30 shadow-2xl max-w-[min(1020px,96vw)] overflow-x-auto"
             role="toolbar"
             aria-label="Arena Camera and Environment Controls"
           >
-            {/* Camera view preset buttons (includes Player Follow + Phase 1 Arena cameras) */}
-            <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-900/90 border border-slate-700/60 overflow-x-auto max-w-full">
+            {/* Camera view preset buttons */}
+            <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-900/90 border border-slate-700/60 shrink-0">
               {CAMERA_PRESET_LIST.map((preset) => {
                 const isActive = preset.id === activePreset;
                 return (
@@ -534,7 +435,7 @@ export function ArenaHud({
                     key={preset.id}
                     type="button"
                     onClick={() => onSelectPreset(preset.id)}
-                    className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[34px] ${
+                    className={`px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[38px] ${
                       isActive
                         ? 'bg-[#0ea5e9] text-[#04101a]'
                         : 'text-slate-300 hover:text-white hover:bg-slate-800'
@@ -546,13 +447,24 @@ export function ArenaHud({
               })}
             </div>
 
-            <span className="h-6 w-px bg-slate-600/40 hidden sm:inline-block" aria-hidden="true" />
+            <span className="h-6 w-px bg-slate-600/40 shrink-0" aria-hidden="true" />
 
-            {/* Touch Pad Toggle (auto-shown on touch devices, toggleable on desktop) */}
+            {/* Switch Active Athlete */}
             <button
               type="button"
-              onClick={() => setTouchVisible((prev) => !prev)}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[34px] ${
+              onClick={onSwitchPlayer}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-600/40 text-xs font-medium text-slate-100 transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[38px]"
+              title="Switch to nearest Home teammate (Q)"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-sky-300" />
+              <span>Switch</span>
+            </button>
+
+            {/* Touch Pad Toggle */}
+            <button
+              type="button"
+              onClick={() => setTouchOverride(!touchVisible)}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[38px] ${
                 touchVisible
                   ? 'bg-[#0ea5e9]/20 border-sky-400/50 text-sky-200'
                   : 'bg-slate-800/90 hover:bg-slate-700 border-slate-600/40 text-slate-100'
@@ -567,7 +479,7 @@ export function ArenaHud({
             <button
               type="button"
               onClick={onCycleLighting}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-600/40 text-xs font-medium text-slate-100 transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[34px]"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-600/40 text-xs font-medium text-slate-100 transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[38px]"
               title="Cycle arena lighting preset"
             >
               <Sun className="w-3.5 h-3.5 text-amber-300" />
@@ -578,7 +490,7 @@ export function ArenaHud({
             <button
               type="button"
               onClick={onResetCamera}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-600/40 text-xs font-medium text-slate-100 transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[34px]"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-600/40 text-xs font-medium text-slate-100 transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[38px]"
               title="Reset camera (C)"
             >
               <RotateCcw className="w-3.5 h-3.5 text-sky-300" />
@@ -589,7 +501,7 @@ export function ArenaHud({
             <button
               type="button"
               onClick={onTogglePause}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[34px] ${
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[38px] ${
                 matchStatus.isPaused
                   ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
                   : 'bg-slate-800/90 hover:bg-slate-700 border-slate-600/40 text-slate-100'
@@ -604,7 +516,7 @@ export function ArenaHud({
             <button
               type="button"
               onClick={onOpenSettings}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-600/40 text-xs font-medium text-slate-100 transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[34px]"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-600/40 text-xs font-medium text-slate-100 transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[38px]"
               title="Open settings"
             >
               <Settings className="w-3.5 h-3.5 text-slate-200" />

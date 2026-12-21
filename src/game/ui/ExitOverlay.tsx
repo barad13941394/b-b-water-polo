@@ -7,8 +7,16 @@ interface ExitOverlayProps {
 
 export function ExitOverlay({ onReturnToMenu, onPlay }: ExitOverlayProps) {
   return (
-    <div className="fixed inset-0 z-30 flex items-center justify-center p-6 bg-[#050d16]/90">
-      <div className="w-full max-w-md rounded-xl bg-[#0a1826] border border-slate-600/35 p-8 flex flex-col items-center text-center shadow-2xl">
+    <div
+      className="fixed inset-0 z-30 flex items-center justify-center bg-[#050d16]/90"
+      style={{
+        paddingTop: 'max(1rem, var(--safe-top))',
+        paddingRight: 'max(1rem, var(--safe-right))',
+        paddingBottom: 'max(1rem, var(--safe-bottom))',
+        paddingLeft: 'max(1rem, var(--safe-left))',
+      }}
+    >
+      <div className="w-full max-w-md rounded-xl bg-[#0a1826] border border-slate-600/35 p-6 sm:p-8 flex flex-col items-center text-center shadow-2xl">
         <BrandLogo compact />
         <h2
           className="mt-6 text-3xl font-bold tracking-[0.06em] text-white"
@@ -17,7 +25,7 @@ export function ExitOverlay({ onReturnToMenu, onPlay }: ExitOverlayProps) {
           SESSION ENDED
         </h2>
         <p className="mt-2 text-sm text-slate-300 leading-relaxed">
-          Thank you for previewing the B&amp;B Waterpolo Phase 1 arena foundation. You may close this tab or return to the arena.
+          Thank you for playing B&amp;B Waterpolo. You may close this tab or return to the arena.
         </p>
         <div className="mt-7 flex items-center gap-3 w-full">
           <button

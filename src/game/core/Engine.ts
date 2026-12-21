@@ -60,6 +60,7 @@ export class WaterPoloEngine {
   private pointerDownY = 0;
   private pointerDownButton = -1;
   private isChargingWithMouse = false;
+  private modalInputLocked = false;
   private lastIntroState: MatchState = 'PRE_MATCH';
   private userOverrodeIntroCam = false;
   private readonly frameSamplesMs = new Float32Array(120);
@@ -76,6 +77,7 @@ export class WaterPoloEngine {
   private readonly handleCanvasMouseLeave: () => void;
   private readonly handleWindowBlur: () => void;
   private readonly handleCanvasContextMenu: (event: MouseEvent) => void;
+  private readonly handleViewportResize: () => void;
 
   constructor(
     container: HTMLElement,
@@ -104,7 +106,7 @@ export class WaterPoloEngine {
       this.isSoftwareGl,
       callbacks.onPresetChanged,
     );
-    this.cameraController.setSensitivity(initialSettings.cameraSensitivity);
+    this.cameraController.applyCustomization(initialSettings);
     this.cameraController.setMenuOrbit(true, initialSettings.autoOrbitMenu);
 
     if (!this.isSoftwareGl) {
@@ -135,7 +137,7 @@ export class WaterPoloEngine {
     };
 
     this.handlePointerDown = (event: PointerEvent) => {
-      if (this.currentMode !== 'arena' || event.pointerType === 'touch') return;
+      if (this.modalInputLocked || this.currentMode !== 'arena' || event.pointerType === 'touch') return;
       this.pointerDownX = event.clientX;
       this.pointerDownY = event.clientY;
       this.pointerDownButton = event.button;
@@ -169,7 +171,7 @@ export class WaterPoloEngine {
         return;
       }
 
-      if (this.currentMode !== 'arena' || event.pointerType === 'touch') return;
+      if (this.modalInputLocked || this.currentMode !== 'arena' || event.pointerType === 'touch') return;
       if (event.button !== this.pointerDownButton) return;
       const dist = Math.hypot(event.clientX - this.pointerDownX, event.clientY - this.pointerDownY);
       this.pointerDownButton = -1;
@@ -206,6 +208,19 @@ export class WaterPoloEngine {
     window.addEventListener('blur', this.handleWindowBlur, false);
     window.addEventListener('contextmenu', this.handleCanvasContextMenu, false);
     document.addEventListener('visibilitychange', this.handleVisibilityChange);
+
+    this.handleViewportResize = () => {
+      if (this.isDisposed) return;
+      const width = Math.max(1, Math.floor(this.container.clientWidth || window.innerWidth));
+      const height = Math.max(1, Math.floor(this.container.clientHeight || window.innerHeight));
+      this.cameraController.resize(width, height);
+      this.renderer.setPixelRatio(getTargetPixelRatio(this.isSoftwareGl, this.currentSettings.quality));
+      this.renderer.setSize(width, height);
+    };
+
+    window.addEventListener('resize', this.handleViewportResize, { passive: true });
+    window.addEventListener('orientationchange', this.handleViewportResize, { passive: true });
+    window.visualViewport?.addEventListener('resize', this.handleViewportResize, { passive: true });
 
     this.resizeObserver = new ResizeObserver((entries) => {
       const entry = entries[0];
@@ -335,12 +350,25 @@ export class WaterPoloEngine {
     return this.arenaScene.requestStealBall();
   }
 
+  public switchPlayer(): boolean {
+    return this.arenaScene.switchPlayer();
+  }
+
+  public setModalInputLocked(locked: boolean): void {
+    this.modalInputLocked = locked;
+    if (locked) {
+      this.abortMouseCharge();
+    }
+    this.arenaScene.setModalInputLocked(locked);
+    this.cameraController.setInputEnabled(!locked);
+  }
+
   public applySettings(settings: GameSettings): void {
     const qualityChanged = settings.quality !== this.currentSettings.quality;
     this.currentSettings = { ...settings };
 
     this.arenaScene.applySettings(settings, this.renderer);
-    this.cameraController.setSensitivity(settings.cameraSensitivity);
+    this.cameraController.applyCustomization(settings);
     this.cameraController.setMenuOrbit(this.currentMode === 'menu', settings.autoOrbitMenu);
 
     if (qualityChanged) {
@@ -468,6 +496,9 @@ export class WaterPoloEngine {
     delete window.__WATERPOLO_PERF__;
 
     this.resizeObserver.disconnect();
+    window.removeEventListener('resize', this.handleViewportResize);
+    window.removeEventListener('orientationchange', this.handleViewportResize);
+    window.visualViewport?.removeEventListener('resize', this.handleViewportResize);
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
 
     const canvas = this.renderer.domElement;

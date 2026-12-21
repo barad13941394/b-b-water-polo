@@ -53,7 +53,7 @@ export class GoalDetector {
     // Slight margin inside posts/crossbar so balls glancing frame aluminum never false-score
     const validHalfW = halfInnerW - r * 0.25;
     const validMaxY = innerHeight - r * 0.2;
-    const validMinY = -0.05;
+    const validMinY = -0.12;
     // Full crossing threshold: ball completely beyond the front face of the goal line
     const fullCrossOffset = r * 0.85;
 

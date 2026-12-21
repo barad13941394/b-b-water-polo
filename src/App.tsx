@@ -42,28 +42,30 @@ export default function App() {
     canSteal: false,
     possession: 'none',
     carrierLabel: null,
+    activePlayerLabel: '#7 DR',
     shotCharge: 0,
     stealState: 'NORMAL_SWIMMING',
     stealFeedback: null,
   });
-  const [matchStatus, setMatchStatus] = useState<MatchHudStatus>({
+  const [matchStatus, setMatchStatus] = useState<MatchHudStatus>(() => ({
     state: 'PRE_MATCH',
     countdown: null,
     possession: 'none',
     attackingTeam: 'none',
     carrierLabel: null,
+    activePlayerLabel: '#7 DR',
     isPaused: false,
     scoreHome: 0,
     scoreAway: 0,
     period: 1,
-    clockSeconds: 480,
+    clockSeconds: initialSettingsRef.current.quarterDurationSeconds,
     lastScoringTeam: null,
     lastScorerLabel: null,
     goalBannerActive: false,
     foulCallActive: false,
     foulReason: null,
     foulTeam: null,
-  });
+  }));
   const [webglError, setWebglError] = useState<string | null>(null);
   const [contextLost, setContextLost] = useState(false);
 
@@ -97,6 +99,12 @@ export default function App() {
       engineRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    const locked =
+      settingsOpen || (viewMode === 'arena' && matchStatus.state === 'MATCH_ENDED');
+    engineRef.current?.setModalInputLocked(locked);
+  }, [matchStatus.state, settingsOpen, viewMode]);
 
   const handleSettingsChange = useCallback((next: GameSettings) => {
     setSettings(next);
@@ -165,6 +173,10 @@ export default function App() {
     engineRef.current?.requestStealBall();
   }, []);
 
+  const handleSwitchPlayer = useCallback(() => {
+    engineRef.current?.switchPlayer();
+  }, []);
+
   const handleTogglePause = useCallback(() => {
     engineRef.current?.toggleMatchPause();
   }, []);
@@ -213,6 +225,8 @@ export default function App() {
 
       {!webglError && !contextLost && viewMode === 'arena' && (
         <ArenaHud
+          settings={settings}
+          settingsOpen={settingsOpen}
           activePreset={activePreset}
           lightingPreset={settings.lightingPreset}
           swimState={swimState}
@@ -231,6 +245,7 @@ export default function App() {
           onPassBall={handlePassBall}
           onDropBall={handleDropBall}
           onStealBall={handleStealBall}
+          onSwitchPlayer={handleSwitchPlayer}
           onTogglePause={handleTogglePause}
         />
       )}

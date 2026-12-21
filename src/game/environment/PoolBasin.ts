@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { ARENA_CONFIG, ZONE_COLORS } from '../config/ArenaConfig';
+import type { GraphicsQuality } from '../config/SettingsConfig';
 import type { MaterialLibrary } from '../assets/MaterialLibrary';
 import type { ResourceRegistry } from '../core/ResourceRegistry';
 
@@ -12,6 +13,7 @@ export class PoolBasin {
   private readonly dummyPos = new THREE.Vector3();
   private readonly dummyQuat = new THREE.Quaternion();
   private readonly dummyScale = new THREE.Vector3(1, 1, 1);
+  private floatUpdateTick = 0;
 
   constructor(materials: MaterialLibrary, registry: ResourceRegistry) {
     this.group.name = 'CompetitionPoolBasin';
@@ -670,13 +672,16 @@ export class PoolBasin {
     this.fieldZonesGroup.visible = visible;
   }
 
-  public update(getWaveHeightAt: (x: number, z: number) => number): void {
+  public update(getWaveHeightAt: (x: number, z: number) => number, quality: GraphicsQuality = 'high'): void {
+    this.floatUpdateTick += 1;
+    const stride = quality === 'low' ? 3 : quality === 'medium' ? 2 : 1;
+    if (this.floatUpdateTick % stride !== 0) return;
+
+    this.dummyMatrix.identity();
     for (let i = 0; i < this.floatBaseTransforms.length; i++) {
       const f = this.floatBaseTransforms[i];
       const wy = getWaveHeightAt(f.x, f.z);
-      this.dummyPos.set(f.x, wy + 0.008, f.z);
-      this.dummyQuat.identity();
-      this.dummyMatrix.compose(this.dummyPos, this.dummyQuat, this.dummyScale);
+      this.dummyMatrix.setPosition(f.x, wy + 0.008, f.z);
       f.mat.setMatrixAt(f.idx, this.dummyMatrix);
     }
     for (let i = 0; i < this.laneFloatMeshes.length; i++) {

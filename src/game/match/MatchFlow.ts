@@ -90,6 +90,7 @@ export class MatchFlow {
   private scoreHome = 0;
   private scoreAway = 0;
   private period = 1;
+  private quarterDurationSeconds = QUARTER_DURATION_SECONDS;
   private clockSeconds = QUARTER_DURATION_SECONDS;
   private lastScoringTeam: 'home' | 'away' | null = null;
   private lastScorerLabel: string | null = null;
@@ -158,8 +159,23 @@ export class MatchFlow {
     return this.state === 'MATCH_PAUSED';
   }
 
+  public setQuarterDuration(seconds: number): void {
+    const clamped = Math.max(60, Math.min(600, Math.round(seconds)));
+    const prevDur = this.quarterDurationSeconds;
+    this.quarterDurationSeconds = clamped;
+    if (this.state === 'PRE_MATCH') {
+      this.clockSeconds = clamped;
+    } else if (prevDur !== clamped) {
+      this.clockSeconds = Math.min(this.clockSeconds, clamped);
+    }
+  }
+
+  public getQuarterDuration(): number {
+    return this.quarterDurationSeconds;
+  }
+
   /**
-   * Starts a fresh official match opening sequence, resetting score and clock to 0-0 Q1 8:00.
+   * Starts a fresh official match opening sequence, resetting score and clock to 0-0 Q1.
    * Ignored if an opening sequence is already active (prevents duplicate kickoffs).
    */
   public startOpeningSequence(): boolean {
@@ -170,7 +186,7 @@ export class MatchFlow {
     this.scoreHome = 0;
     this.scoreAway = 0;
     this.period = 1;
-    this.clockSeconds = QUARTER_DURATION_SECONDS;
+    this.clockSeconds = this.quarterDurationSeconds;
     this.lastScoringTeam = null;
     this.lastScorerLabel = null;
     this.restartPossessionTeam = null;
@@ -225,7 +241,7 @@ export class MatchFlow {
     this.scoreHome = 0;
     this.scoreAway = 0;
     this.period = 1;
-    this.clockSeconds = QUARTER_DURATION_SECONDS;
+    this.clockSeconds = this.quarterDurationSeconds;
     this.lastScoringTeam = null;
     this.lastScorerLabel = null;
     this.restartPossessionTeam = null;
@@ -303,7 +319,7 @@ export class MatchFlow {
       if (this.clockSeconds <= 0) {
         if (this.period < 4) {
           this.period += 1;
-          this.clockSeconds = QUARTER_DURATION_SECONDS;
+          this.clockSeconds = this.quarterDurationSeconds;
           this.onWhistle?.();
         } else {
           this.clockSeconds = 0;

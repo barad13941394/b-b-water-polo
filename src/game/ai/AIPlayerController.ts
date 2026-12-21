@@ -211,6 +211,23 @@ export class AIPlayerController {
     return this.model.joints.rightHandSocket;
   }
 
+  public getSnapshot(): SwimPhysicsSnapshot {
+    return this.physics.getSnapshot();
+  }
+
+  public setHumanActive(isHuman: boolean): void {
+    this.agentView.isHuman = isHuman;
+  }
+
+  public emitStealSplash(intensity: number): void {
+    const snap = this.physics.getSnapshot();
+    this.waterInteraction.emitBurst(snap.x, snap.z, this.model.joints.root.position.y, intensity);
+  }
+
+  public applyStealImpulse(targetSpeed: number): void {
+    this.physics.applyVelocityImpulse(targetSpeed);
+  }
+
   public setDetailLOD(highDetail: boolean): void {
     this.model.setDetailLOD(highDetail);
   }
@@ -433,6 +450,7 @@ export class AIPlayerController {
     isActivePlay: boolean,
     kickoffOverride?: AIKickoffOverride | null,
     celebrationPose?: 'celebrate' | 'disappointed' | null,
+    humanOverride?: { input: SwimInput; ballPose: BallPoseInput } | null,
   ): void {
     const dt = Math.min(deltaSeconds, 0.05);
     this.shootCooldown = Math.max(0, this.shootCooldown - dt);
@@ -442,6 +460,21 @@ export class AIPlayerController {
     this.dislodgedTimer = Math.max(0, this.dislodgedTimer - dt);
     this.stealThreatTimer = Math.max(0, this.stealThreatTimer - dt);
     this.stealDecisionCooldown = Math.max(0, this.stealDecisionCooldown - dt);
+
+    if (humanOverride && !this.goalkeeperAI) {
+      this.agentView.isHuman = true;
+      this.aiState = this.hasBall ? 'Attacking' : 'Swimming';
+      const snap = this.physics.update(dt, humanOverride.input);
+      const waveY = getWaveHeightAt(snap.x, snap.z);
+      this.animation.update(this.model.joints, snap, waveY, dt, humanOverride.ballPose);
+      this.waterInteraction.update(snap, waveY, elapsedSeconds, dt);
+      this.group.updateMatrixWorld(true);
+      this.syncAgentView();
+      return;
+    }
+
+    this.agentView.isHuman = false;
+    this.input.sprint = false;
 
     const order = coordinator.getOrder(this.entry.id);
     if (order) {
@@ -826,6 +859,7 @@ export class AIPlayerController {
             kickoffOverride.faceZ,
             0.35,
           );
+          this.input.sprint = true;
           if (this.pickupCooldown <= 0 && distToBall <= 2.15 && ball.y < 0.9 && callbacks.requestPickup(this.entry.id)) {
             this.pickupAnim.start();
             this.tacticalState = 'COLLECT_BALL';
@@ -1068,6 +1102,7 @@ export class AIPlayerController {
             ball.z,
             order.arriveRadius,
           );
+          this.input.sprint = distToBall > 2.2;
           if (this.pickupCooldown <= 0 && distToBall <= 2.25 && ball.y < 1.0 && callbacks.requestPickup(this.entry.id)) {
             this.pickupAnim.start();
             this.tacticalState = 'COLLECT_BALL';

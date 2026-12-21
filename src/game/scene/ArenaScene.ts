@@ -58,6 +58,7 @@ export interface BallHudStatus {
   canSteal: boolean;
   possession: TeamPossession;
   carrierLabel: string | null;
+  activePlayerLabel: string;
   /** Live normalized shot charge 0.0 .. 1.0 while charging. */
   shotCharge: number;
   stealState: StealState;
@@ -70,6 +71,7 @@ export interface MatchHudStatus {
   possession: TeamPossession;
   attackingTeam: TeamPossession;
   carrierLabel: string | null;
+  activePlayerLabel: string;
   isPaused: boolean;
   scoreHome: number;
   scoreAway: number;
@@ -170,7 +172,11 @@ export class ArenaScene {
     foulTeam: null,
   };
 
-  // Single-owner ball possession tracking
+  // Single-owner ball possession & active-human switching tracking
+  private activeHumanId: string = HUMAN_AGENT_ID;
+  private lastSwitchedFromId: string | null = null;
+  private lastSwitchSimTime = -10;
+  private humanFallbackCarrierTimer = 0;
   private ballState: BallActionState = 'loose'; // Human-specific action animation state
   private shotCharge = 0; // Normalized 0.0 .. 1.0 charge level
   private pendingPickupAiId: string | null = null;
@@ -183,7 +189,7 @@ export class ArenaScene {
   private lastPassTime = -10;
   private lastShotTeam: 'home' | 'away' | null = null;
   private lastShotLabel: string | null = null;
-  private elapsedSecondsRef = 0;
+  private simElapsedSeconds = 0;
 
   private lastStealJumpLift = 0;
   private lastStealArmExt = 0;
@@ -199,11 +205,15 @@ export class ArenaScene {
   private lastReportedCanSteal = false;
   private lastReportedPossession: TeamPossession = 'none';
   private lastReportedCarrierLabel: string | null = null;
+  private lastReportedBallActivePlayer = '';
   private lastReportedChargePercent = -1;
   private lastReportedStealState: StealState = 'NORMAL_SWIMMING';
   private lastReportedStealFeedback: string | null = null;
   private lastReportedMatchState: MatchState = 'PRE_MATCH';
   private lastReportedCountdown: number | null = null;
+  private lastReportedMatchPossession: TeamPossession = 'none';
+  private lastReportedMatchCarrierLabel: string | null = null;
+  private lastReportedMatchActivePlayer = '';
   private lastReportedScoreHome = 0;
   private lastReportedScoreAway = 0;
   private lastReportedPeriod = 1;
@@ -355,6 +365,7 @@ export class ArenaScene {
         onPickupRequest: () => this.requestPickupBall(),
         onDropRequest: () => this.requestDropBall(),
         onStealRequest: () => this.requestStealBall(),
+        onSwitchPlayerRequest: () => this.switchPlayer(),
       },
       this.sharedPlayerAssets,
     );
@@ -444,7 +455,7 @@ export class ArenaScene {
         this.reportMatchStatusIfChanged();
       },
       onStealThreat: (_stealerId: string, targetCarrierId: string, stealerX: number, stealerZ: number) => {
-        if (targetCarrierId === HUMAN_AGENT_ID) {
+        if (targetCarrierId === this.activeHumanId) {
           this.aiAlertFeedback = 'Defender Closing!';
           this.aiAlertFeedbackTimer = 0.45;
         } else {
@@ -453,13 +464,13 @@ export class ArenaScene {
       },
       onStealDislodged: (_stealerId: string, dislodgedCarrierId: string | null, knockVelocity: THREE.Vector3) => {
         if (!dislodgedCarrierId) return;
-        const wasHuman = this.carrierKind === 'human' && dislodgedCarrierId === HUMAN_AGENT_ID;
+        const wasHuman = this.carrierKind === 'human' && dislodgedCarrierId === this.activeHumanId;
         const victimAi =
           this.carrierKind === 'ai' && this.carrierAiId === dislodgedCarrierId
             ? this.aiMap.get(dislodgedCarrierId)
             : undefined;
 
-        if (!wasHuman && !victimAi) return;
+        if (!wasHuman && !victimAi && !(this.carrierKind === 'ai' && dislodgedCarrierId === HUMAN_AGENT_ID)) return;
 
         this.ballAttachment.detachToWorld(_releaseOrigin);
         if (wasHuman) {
@@ -480,6 +491,10 @@ export class ArenaScene {
           );
           this.aiAlertFeedback = 'Ball Knocked Loose!';
           this.aiAlertFeedbackTimer = 0.95;
+        } else {
+          this.humanPickupLockoutTimer = STEAL_CONFIG.opponentPickupLockoutSeconds;
+          this.humanDislodgedDuration = STEAL_CONFIG.opponentRecoilSeconds;
+          this.humanDislodgedTimer = this.humanDislodgedDuration;
         }
 
         this.carrierKind = 'none';
@@ -571,7 +586,7 @@ export class ArenaScene {
     this.carrierAiId = null;
     this.carrierTeam = 'none';
     this.lastThrowerId = agentId;
-    this.lastThrowTime = this.elapsedSecondsRef;
+    this.lastThrowTime = this.simElapsedSeconds;
     this.intendedReceiverId = null;
     this.lastShotTeam = ai.entry.team;
     const defendingCoord = ai.entry.team === 'home' ? this.awayCoordinator : this.homeCoordinator;
@@ -620,12 +635,12 @@ export class ArenaScene {
     this.carrierAiId = null;
     this.carrierTeam = 'none';
     this.lastThrowerId = agentId;
-    this.lastThrowTime = this.elapsedSecondsRef;
+    this.lastThrowTime = this.simElapsedSeconds;
     this.intendedReceiverId = targetAgentId;
-    this.lastPassTime = this.elapsedSecondsRef;
+    this.lastPassTime = this.simElapsedSeconds;
     const ownCoord = ai.entry.team === 'home' ? this.homeCoordinator : this.awayCoordinator;
     const oppCoord = ai.entry.team === 'home' ? this.awayCoordinator : this.homeCoordinator;
-    ownCoord.recordPass(agentId, targetAgentId, this.elapsedSecondsRef);
+    ownCoord.recordPass(agentId, targetAgentId, this.simElapsedSeconds);
     oppCoord.observeOpponentPass(agentId, targetAgentId);
     this.homeCoordinator.invalidateDecisions(true);
     this.awayCoordinator.invalidateDecisions(true);
@@ -655,6 +670,7 @@ export class ArenaScene {
 
   public applySettings(settings: GameSettings, renderer: THREE.WebGLRenderer): void {
     this.currentQuality = settings.quality;
+    this.matchFlow.setQuarterDuration(settings.quarterDurationSeconds);
     const presetValues = this.lightingRig.applyPreset(settings.lightingPreset, this.scene, renderer);
     this.lightingRig.setQuality(settings.quality, this.isSoftwareGl);
     this.waterSurface.setQuality(settings.quality, this.isSoftwareGl);
@@ -732,12 +748,16 @@ export class ArenaScene {
   }
 
   private resetAllAthletesToHome(): void {
+    this.activeHumanId = HUMAN_AGENT_ID;
+    this.lastSwitchedFromId = null;
+    this.humanFallbackCarrierTimer = 0;
     this.player.resetToHome(
       HUMAN_ROSTER_ENTRY.homeX,
       HUMAN_ROSTER_ENTRY.homeZ,
       HUMAN_ROSTER_ENTRY.initialYaw,
     );
     const snap = this.player.getSnapshot();
+    this.humanAgentView.isHuman = true;
     this.humanAgentView.x = snap.x;
     this.humanAgentView.z = snap.z;
     this.humanAgentView.yaw = snap.yaw;
@@ -746,6 +766,7 @@ export class ArenaScene {
     this.humanAgentView.hasBall = false;
     for (let i = 0; i < this.aiPlayers.length; i++) {
       this.aiPlayers[i].resetToHome();
+      this.aiPlayers[i].setHumanActive(false);
     }
   }
 
@@ -805,6 +826,10 @@ export class ArenaScene {
     return this.officials.getRefereeWorldPosition(out);
   }
 
+  public setModalInputLocked(locked: boolean): void {
+    this.player.setModalInputLocked(locked);
+  }
+
   public setPlayerControlsEnabled(enabled: boolean): void {
     this.isActivePlay = enabled;
     this.player.setControlsEnabled(enabled);
@@ -814,8 +839,144 @@ export class ArenaScene {
     this.player.setTouchInput(input);
   }
 
+  private getActiveHumanHandSocket(): THREE.Group {
+    if (this.activeHumanId === HUMAN_AGENT_ID) {
+      return this.player.getRightHandSocket();
+    }
+    return this.aiMap.get(this.activeHumanId)?.getRightHandSocket() ?? this.player.getRightHandSocket();
+  }
+
+  private getActiveHumanSnapshot(): SwimPhysicsSnapshot {
+    if (this.activeHumanId === HUMAN_AGENT_ID) {
+      return this.player.getSnapshot();
+    }
+    return this.aiMap.get(this.activeHumanId)?.getSnapshot() ?? this.player.getSnapshot();
+  }
+
+  private getActiveHumanRosterEntry() {
+    if (this.activeHumanId === HUMAN_AGENT_ID) {
+      return HUMAN_ROSTER_ENTRY;
+    }
+    return this.aiMap.get(this.activeHumanId)?.entry ?? HUMAN_ROSTER_ENTRY;
+  }
+
+  public getActivePlayerLabel(): string {
+    const entry = this.getActiveRosterLabelEntry();
+    return `#${entry.capNumber} ${POSITION_SHORT_LABELS[entry.position]}`;
+  }
+
+  private getRosterEntryForId(agentId: string) {
+    if (agentId === HUMAN_AGENT_ID) return HUMAN_ROSTER_ENTRY;
+    return this.aiMap.get(agentId)?.entry ?? HUMAN_ROSTER_ENTRY;
+  }
+
+  private getActiveRosterLabelEntry() {
+    return this.getRosterEntryForId(this.activeHumanId);
+  }
+
   public getPlayerSnapshot(): SwimPhysicsSnapshot {
-    return this.player.getSnapshot();
+    return this.getActiveHumanSnapshot();
+  }
+
+  public getActiveHumanId(): string {
+    return this.activeHumanId;
+  }
+
+  /**
+   * Seamlessly transfers human control in-place to the best eligible Home field teammate
+   * without resetting positions, cap numbers, or dropping possession.
+   */
+  public switchPlayer(): boolean {
+    if (!this.latestMatchSnap.areControlsUnlocked || this.matchFlow.isPaused()) return false;
+
+    const prevId = this.activeHumanId;
+    let nextId: string | null = null;
+
+    // 1. If a Home AI field teammate currently holds the ball, switch directly onto the ball carrier
+    if (
+      this.carrierTeam === 'home' &&
+      this.carrierKind === 'ai' &&
+      this.carrierAiId &&
+      this.carrierAiId !== prevId
+    ) {
+      const carrierAi = this.aiMap.get(this.carrierAiId);
+      if (carrierAi && !carrierAi.entry.isGoalkeeper) {
+        nextId = this.carrierAiId;
+      }
+    }
+
+    // 2. Otherwise pick the closest Home non-goalkeeper field teammate to the live ball
+    if (!nextId) {
+      const bx = this.ballPhysics.position.x;
+      const bz = this.ballPhysics.position.z;
+      const candidates: { id: string; dist: number }[] = [];
+      for (let i = 0; i < this.allAgentViews.length; i++) {
+        const a = this.allAgentViews[i];
+        if (a.team !== 'home' || a.isGoalkeeper || a.id === prevId) continue;
+        candidates.push({ id: a.id, dist: Math.hypot(a.x - bx, a.z - bz) });
+      }
+      candidates.sort((a, b) => a.dist - b.dist);
+      if (candidates.length > 0) {
+        const recentBackSwitch =
+          this.simElapsedSeconds - this.lastSwitchSimTime < 2.5 &&
+          candidates.length > 1 &&
+          candidates[0].id === this.lastSwitchedFromId &&
+          candidates[1].dist <= candidates[0].dist + 4.0;
+        nextId = recentBackSwitch ? candidates[1].id : candidates[0].id;
+      }
+    }
+
+    if (!nextId || nextId === prevId) return false;
+
+    // Cleanly cancel transient action wind-ups on switch without altering ball world state
+    this.pickupAnim.cancel();
+    this.shootingAnim.cancel();
+    this.passingAnim.cancel();
+    this.stealSystem.reset();
+    this.lastStealJumpLift = 0;
+    this.lastStealArmExt = 0;
+    this.lastStealProgress = 0;
+    this.lastStealFeedback = null;
+    this.shotCharge = 0;
+
+    // Preserve held ball ownership across the human/AI boundary seamlessly
+    if (this.carrierKind === 'human') {
+      // Previous human was holding the ball -> hand off carrier ownership to prevId as AI teammate
+      this.carrierKind = 'ai';
+      this.carrierAiId = prevId;
+      if (prevId === HUMAN_AGENT_ID) {
+        this.humanFallbackCarrierTimer = 0;
+      } else {
+        this.aiMap.get(prevId)?.setHasBall(true);
+      }
+    } else if (this.carrierKind === 'ai' && this.carrierAiId === nextId) {
+      // Target teammate already holds the ball -> convert cleanly to human possession
+      this.aiMap.get(nextId)?.cancelBallActions();
+      this.aiMap.get(nextId)?.setHasBall(false);
+      this.carrierKind = 'human';
+      this.carrierAiId = null;
+    }
+
+    this.activeHumanId = nextId;
+    this.lastSwitchedFromId = prevId;
+    this.lastSwitchSimTime = this.simElapsedSeconds;
+
+    if (prevId !== HUMAN_AGENT_ID) {
+      this.aiMap.get(prevId)?.setHumanActive(false);
+    }
+    this.humanAgentView.isHuman = nextId === HUMAN_AGENT_ID;
+    if (nextId !== HUMAN_AGENT_ID) {
+      this.aiMap.get(nextId)?.setHumanActive(true);
+    }
+
+    this.ballState = this.carrierKind === 'human' ? 'holding' : 'loose';
+    this.aiAlertFeedback = `Switched → ${this.getActivePlayerLabel()}`;
+    this.aiAlertFeedbackTimer = 1.1;
+
+    this.homeCoordinator.invalidateDecisions(false);
+    this.reportBallStatusIfChanged();
+    this.reportMatchStatusIfChanged();
+    return true;
   }
 
   public getStealState(): StealState {
@@ -832,15 +993,21 @@ export class ArenaScene {
     carrierX: number | null;
     carrierZ: number | null;
   } {
-    const snap = this.player.getSnapshot();
+    const snap = this.getActiveHumanSnapshot();
     let carrierX: number | null = null;
     let carrierZ: number | null = null;
     if (this.carrierKind === 'ai' && this.carrierAiId) {
-      const carrier = this.aiMap.get(this.carrierAiId);
-      if (carrier) {
-        const view = carrier.syncAgentView();
-        carrierX = view.x;
-        carrierZ = view.z;
+      if (this.carrierAiId === HUMAN_AGENT_ID) {
+        const hv = this.player.getSnapshot();
+        carrierX = hv.x;
+        carrierZ = hv.z;
+      } else {
+        const carrier = this.aiMap.get(this.carrierAiId);
+        if (carrier) {
+          const view = carrier.syncAgentView();
+          carrierX = view.x;
+          carrierZ = view.z;
+        }
       }
     }
     const mState = this.latestMatchSnap.state;
@@ -880,7 +1047,8 @@ export class ArenaScene {
   }
 
   public getBallStatus(): BallHudStatus {
-    const snap = this.player.getSnapshot();
+    const snap = this.getActiveHumanSnapshot();
+    const activePlayerLabel = this.getActivePlayerLabel();
     const canPickup =
       this.humanPickupLockoutTimer <= 0 &&
       this.carrierKind === 'none' &&
@@ -893,23 +1061,13 @@ export class ArenaScene {
         this.ballPhysics.position.z,
       );
 
-    let carrierLabel: string | null = null;
-    if (this.carrierKind === 'human') {
-      carrierLabel = `You (#7 ${POSITION_SHORT_LABELS[HUMAN_ROSTER_ENTRY.position]})`;
-    } else if (this.carrierKind === 'ai' && this.carrierAiId) {
-      const ai = this.aiMap.get(this.carrierAiId);
-      if (ai) {
-        const teamLabel = ai.entry.team === 'home' ? 'Home' : 'Away';
-        carrierLabel = `${teamLabel} #${ai.entry.capNumber} ${POSITION_SHORT_LABELS[ai.entry.position]}`;
-      }
-    }
-
     return {
       mode: this.ballState,
       canPickup,
       canSteal: this.canHumanAttemptSteal(),
       possession: this.carrierTeam,
-      carrierLabel,
+      carrierLabel: this.getCarrierLabel(),
+      activePlayerLabel,
       shotCharge: this.shotCharge,
       stealState: this.stealSystem.getState(),
       stealFeedback: this.lastStealFeedback ?? this.aiAlertFeedback,
@@ -919,7 +1077,7 @@ export class ArenaScene {
   public requestPickupBall(): void {
     if (!this.latestMatchSnap.isPickupAllowed || this.humanPickupLockoutTimer > 0) return;
     if (this.ballState !== 'loose' || this.carrierKind !== 'none') return;
-    const snap = this.player.getSnapshot();
+    const snap = this.getActiveHumanSnapshot();
     if (
       !this.ballAttachment.canPickup(
         snap.x,
@@ -992,14 +1150,15 @@ export class ArenaScene {
     this.shotCharge = 0;
     if (this.carrierKind === 'human' && this.ballAttachment.isAttached()) {
       this.ballAttachment.detachToWorld(_releaseOrigin);
-      const fwd = this.player.getForwardVector(_forwardDir);
-      _launchVel.set(fwd.x * 0.9, 0.35, fwd.z * 0.9);
+      const snap = this.getActiveHumanSnapshot();
+      _forwardDir.set(Math.sin(snap.yaw), 0, Math.cos(snap.yaw));
+      _launchVel.set(_forwardDir.x * 0.9, 0.35, _forwardDir.z * 0.9);
       const waveY = this.getWaveHeightFn(_releaseOrigin.x, _releaseOrigin.z);
       this.ballPhysics.launch(_releaseOrigin, _launchVel, 1.4, 0.2, 0, waveY);
       this.carrierKind = 'none';
       this.carrierTeam = 'none';
-      this.lastThrowerId = HUMAN_AGENT_ID;
-      this.lastThrowTime = this.elapsedSecondsRef;
+      this.lastThrowerId = this.activeHumanId;
+      this.lastThrowTime = this.simElapsedSeconds;
     }
 
     this.ballState = 'loose';
@@ -1015,6 +1174,7 @@ export class ArenaScene {
       status.canSteal !== this.lastReportedCanSteal ||
       status.possession !== this.lastReportedPossession ||
       status.carrierLabel !== this.lastReportedCarrierLabel ||
+      status.activePlayerLabel !== this.lastReportedBallActivePlayer ||
       chargePct !== this.lastReportedChargePercent ||
       status.stealState !== this.lastReportedStealState ||
       status.stealFeedback !== this.lastReportedStealFeedback
@@ -1024,6 +1184,7 @@ export class ArenaScene {
       this.lastReportedCanSteal = status.canSteal;
       this.lastReportedPossession = status.possession;
       this.lastReportedCarrierLabel = status.carrierLabel;
+      this.lastReportedBallActivePlayer = status.activePlayerLabel;
       this.lastReportedChargePercent = chargePct;
       this.lastReportedStealState = status.stealState;
       this.lastReportedStealFeedback = status.stealFeedback;
@@ -1044,7 +1205,7 @@ export class ArenaScene {
     this.ballContext.possession = this.carrierTeam;
     this.ballContext.carrierId =
       this.carrierKind === 'human'
-        ? HUMAN_AGENT_ID
+        ? this.activeHumanId
         : this.carrierKind === 'ai'
           ? this.carrierAiId
           : null;
@@ -1062,9 +1223,13 @@ export class ArenaScene {
 
   private getCarrierLabel(): string | null {
     if (this.carrierKind === 'human') {
-      return `You (#7 ${POSITION_SHORT_LABELS[HUMAN_ROSTER_ENTRY.position]})`;
+      const entry = this.getActiveRosterLabelEntry();
+      return `You (#${entry.capNumber} ${POSITION_SHORT_LABELS[entry.position]})`;
     }
     if (this.carrierKind === 'ai' && this.carrierAiId) {
+      if (this.carrierAiId === HUMAN_AGENT_ID) {
+        return `Home #${HUMAN_ROSTER_ENTRY.capNumber} ${POSITION_SHORT_LABELS[HUMAN_ROSTER_ENTRY.position]}`;
+      }
       const ai = this.aiMap.get(this.carrierAiId);
       if (ai) {
         const teamLabel = ai.entry.team === 'home' ? 'Home' : 'Away';
@@ -1078,12 +1243,14 @@ export class ArenaScene {
     const state = this.matchFlow.getState();
     const countdown = this.latestMatchSnap.countdown;
     const carrierLabel = this.getCarrierLabel();
-    const clockSec = Math.ceil(this.latestMatchSnap.clockSeconds);
+    const activePlayerLabel = this.getActivePlayerLabel();
+    const clockSec = Math.max(0, Math.ceil(this.latestMatchSnap.clockSeconds));
     if (
       state !== this.lastReportedMatchState ||
       countdown !== this.lastReportedCountdown ||
-      this.carrierTeam !== this.lastReportedPossession ||
-      carrierLabel !== this.lastReportedCarrierLabel ||
+      this.carrierTeam !== this.lastReportedMatchPossession ||
+      carrierLabel !== this.lastReportedMatchCarrierLabel ||
+      activePlayerLabel !== this.lastReportedMatchActivePlayer ||
       this.latestMatchSnap.scoreHome !== this.lastReportedScoreHome ||
       this.latestMatchSnap.scoreAway !== this.lastReportedScoreAway ||
       this.latestMatchSnap.period !== this.lastReportedPeriod ||
@@ -1094,6 +1261,9 @@ export class ArenaScene {
     ) {
       this.lastReportedMatchState = state;
       this.lastReportedCountdown = countdown;
+      this.lastReportedMatchPossession = this.carrierTeam;
+      this.lastReportedMatchCarrierLabel = carrierLabel;
+      this.lastReportedMatchActivePlayer = activePlayerLabel;
       this.lastReportedScoreHome = this.latestMatchSnap.scoreHome;
       this.lastReportedScoreAway = this.latestMatchSnap.scoreAway;
       this.lastReportedPeriod = this.latestMatchSnap.period;
@@ -1107,6 +1277,7 @@ export class ArenaScene {
         possession: this.carrierTeam,
         attackingTeam: this.carrierTeam,
         carrierLabel,
+        activePlayerLabel,
         isPaused: state === 'MATCH_PAUSED',
         scoreHome: this.latestMatchSnap.scoreHome,
         scoreAway: this.latestMatchSnap.scoreAway,
@@ -1206,9 +1377,11 @@ export class ArenaScene {
     deltaSeconds: number,
     cameraPosition?: THREE.Vector3,
   ): SwimPhysicsSnapshot {
-    this.elapsedSecondsRef = elapsedSeconds;
     const isPaused = this.matchFlow.isPaused();
     const simDt = isPaused ? 0 : Math.min(Math.max(0, deltaSeconds), 0.05);
+    this.simElapsedSeconds += simDt;
+    const simTime = this.simElapsedSeconds;
+
     this.humanPickupLockoutTimer = Math.max(0, this.humanPickupLockoutTimer - simDt);
     this.humanDislodgedTimer = Math.max(0, this.humanDislodgedTimer - simDt);
     if (this.aiAlertFeedbackTimer > 0) {
@@ -1255,8 +1428,12 @@ export class ArenaScene {
       _ballWorldPos.copy(this.ballPhysics.position);
     }
 
+    // Active human athlete snapshot (works identically for #7 or any switched Home field teammate)
+    const activeHumanPreSnap = this.getActiveHumanSnapshot();
+    const isPrimaryHuman7 = this.activeHumanId === HUMAN_AGENT_ID;
+    const activeHumanAi = !isPrimaryHuman7 ? this.aiMap.get(this.activeHumanId) : undefined;
+
     // Enable/lock human controls seamlessly based on MatchFlow
-    // (Jump steal approach steers smoothly into reach; recovery swim steers toward loose ball, cancellable by Back/Space)
     const stealStateNow = this.stealSystem.getState();
     const inApproachSteer =
       this.latestMatchSnap.areControlsUnlocked &&
@@ -1267,61 +1444,58 @@ export class ArenaScene {
       !isPaused &&
       stealStateNow === 'BALL_RECOVERY';
 
+    let activeHumanSteerOverride: SwimInput | null = null;
     if (inRecoverySwim && this.player.hasRecoveryCancelInput()) {
       this.stealSystem.reset();
       this.lastStealJumpLift = 0;
       this.lastStealArmExt = 0;
       this.lastStealProgress = 0;
       this.lastStealFeedback = null;
-      this.player.setAutopilotInput(null);
       this.player.setControlsEnabled(true);
       this.isActivePlay = true;
     } else if (inApproachSteer) {
       this.isActivePlay = true;
       this.player.setControlsEnabled(true);
       const targetCarrierId = this.stealSystem.getTargetCarrierId();
-      const targetCarrier = targetCarrierId ? this.aiMap.get(targetCarrierId) : null;
       let approachX = _ballWorldPos.x;
       let approachZ = _ballWorldPos.z;
       let arriveRadius = 0.65;
-      if (targetCarrier) {
-        const cView = targetCarrier.syncAgentView();
-        approachX = cView.x;
-        approachZ = cView.z;
-        arriveRadius = 1.24;
+      if (targetCarrierId) {
+        const cView = this.aiMap.get(targetCarrierId)?.syncAgentView();
+        if (cView) {
+          approachX = cView.x;
+          approachZ = cView.z;
+          arriveRadius = 1.24;
+        }
       }
-      this.player.setAutopilotInput(
-        this.computeTargetSteerAutopilot(
-          this.player.getSnapshot(),
-          approachX,
-          approachZ,
-          arriveRadius,
-          _ballWorldPos.x,
-          _ballWorldPos.z,
-        ),
+      activeHumanSteerOverride = this.computeTargetSteerAutopilot(
+        activeHumanPreSnap,
+        approachX,
+        approachZ,
+        arriveRadius,
+        _ballWorldPos.x,
+        _ballWorldPos.z,
       );
     } else if (inRecoverySwim) {
       this.isActivePlay = true;
       this.player.setControlsEnabled(true);
-      this.player.setAutopilotInput(
-        this.computeTargetSteerAutopilot(
-          this.player.getSnapshot(),
-          this.ballPhysics.position.x,
-          this.ballPhysics.position.z,
-          0.52,
-        ),
+      activeHumanSteerOverride = this.computeTargetSteerAutopilot(
+        activeHumanPreSnap,
+        this.ballPhysics.position.x,
+        this.ballPhysics.position.z,
+        0.52,
       );
     } else if (this.latestMatchSnap.areControlsUnlocked && !isPaused) {
       this.isActivePlay = true;
-      this.player.setAutopilotInput(null);
       this.player.setControlsEnabled(true);
     } else if (isLineupPhase) {
       this.isActivePlay = false;
       this.player.setControlsEnabled(false);
-      this.player.setAutopilotInput(this.computeHumanLineupAutopilot(this.player.getSnapshot()));
+      if (isPrimaryHuman7) {
+        activeHumanSteerOverride = this.computeHumanLineupAutopilot(this.player.getSnapshot());
+      }
     } else {
       this.isActivePlay = false;
-      this.player.setAutopilotInput(null);
       this.player.setControlsEnabled(false);
     }
 
@@ -1333,20 +1507,23 @@ export class ArenaScene {
     this.eastGoal.position.y = eastWave * 0.55;
     this.eastGoal.rotation.z = Math.sin(elapsedSeconds * 1.1 + 1.4) * 0.004;
 
-    this.poolBasin.update(this.getWaveHeightFn);
+    this.poolBasin.update(this.getWaveHeightFn, this.currentQuality);
 
     // Refresh agent views and ball context for AI awareness
-    this.syncBallContext(elapsedSeconds);
-    const prevHumanSnap = this.player.getSnapshot();
-    this.humanAgentView.x = prevHumanSnap.x;
-    this.humanAgentView.z = prevHumanSnap.z;
-    this.humanAgentView.yaw = prevHumanSnap.yaw;
-    this.humanAgentView.vx = prevHumanSnap.vx;
-    this.humanAgentView.vz = prevHumanSnap.vz;
-    this.humanAgentView.swimState = prevHumanSnap.state;
-    this.humanAgentView.hasBall = this.carrierKind === 'human';
-    this.humanAgentView.tacticalState =
-      this.ballState === 'pickup'
+    this.syncBallContext(simTime);
+    const prevPlayer7Snap = this.player.getSnapshot();
+    this.humanAgentView.isHuman = isPrimaryHuman7;
+    this.humanAgentView.x = prevPlayer7Snap.x;
+    this.humanAgentView.z = prevPlayer7Snap.z;
+    this.humanAgentView.yaw = prevPlayer7Snap.yaw;
+    this.humanAgentView.vx = prevPlayer7Snap.vx;
+    this.humanAgentView.vz = prevPlayer7Snap.vz;
+    this.humanAgentView.swimState = prevPlayer7Snap.state;
+    this.humanAgentView.hasBall =
+      (this.carrierKind === 'human' && isPrimaryHuman7) ||
+      (this.carrierKind === 'ai' && this.carrierAiId === HUMAN_AGENT_ID);
+    this.humanAgentView.tacticalState = isPrimaryHuman7
+      ? this.ballState === 'pickup'
         ? 'COLLECT_BALL'
         : this.ballState === 'holding'
           ? 'HOLDING_BALL'
@@ -1356,13 +1533,17 @@ export class ArenaScene {
               ? 'SHOOT'
               : this.ballState === 'passing'
                 ? 'PASS'
-                : 'HOLD_POSITION';
+                : 'HOLD_POSITION'
+      : this.humanAgentView.hasBall
+        ? 'HOLDING_BALL'
+        : 'SUPPORT_ATTACK';
+
     for (let i = 0; i < this.aiPlayers.length; i++) {
       this.aiPlayers[i].syncAgentView();
     }
 
     // -------------------------------------------------------------------------
-    // HUMAN ATHLETE UPDATE + BALL ANIMATIONS
+    // ACTIVE HUMAN BALL ANIMATION POSE EVALUATION
     // -------------------------------------------------------------------------
     let pendingShootRelease = false;
     let pendingPassRelease = false;
@@ -1393,7 +1574,6 @@ export class ArenaScene {
       this.ballPoseInput.progress = 1;
     } else if (this.ballState === 'charging') {
       if (this.carrierKind !== 'human') {
-        // Safety guard: never stay stuck charging if possession is lost
         this.shotCharge = 0;
         this.ballState = 'loose';
         this.ballPoseInput.kind = 'none';
@@ -1429,7 +1609,6 @@ export class ArenaScene {
         stealStateNow === 'BALL_DISLODGED' ||
         stealStateNow === 'LOOSE_BALL')
     ) {
-      // Fast athletic jumping steal + dynamic 2-bone right-arm IK tracking the live 3D ball
       this.ballPoseInput.kind = 'steal_jump';
       this.ballPoseInput.progress = this.lastStealProgress;
       this.ballPoseInput.jumpLift = this.lastStealJumpLift;
@@ -1447,13 +1626,194 @@ export class ArenaScene {
       this.ballPoseInput.progress = 0;
     }
 
-    const playerSnap = this.player.update(
+    // -------------------------------------------------------------------------
+    // COORDINATED TEAM AI CONTEXT UPDATE (before driving fallback #7 or AI teammates)
+    // -------------------------------------------------------------------------
+    if (this.ballAttachment.isAttached()) {
+      this.ballAttachment.getHandWorldPosition(_handWorldPos);
+      this.ballPhysics.syncHeldPosition(_handWorldPos);
+    }
+    this.syncBallContext(simTime);
+    this.matchSituation.period = this.latestMatchSnap.period;
+    this.matchSituation.clockSeconds = this.latestMatchSnap.clockSeconds;
+    this.matchSituation.scoreHome = this.latestMatchSnap.scoreHome;
+    this.matchSituation.scoreAway = this.latestMatchSnap.scoreAway;
+    this.matchSituation.isLivePlay = isOpenPlay;
+    this.matchSituation.isStoppage = !isOpenPlay || isPaused;
+    this.matchSituation.isRestart = this.latestMatchSnap.isPostGoalRestart || mState === 'KICKOFF';
+    this.matchSituation.foulCallActive = this.latestMatchSnap.foulCallActive;
+    this.matchSituation.foulTeam = this.latestMatchSnap.foulTeam;
+    this.matchSituation.elapsedSeconds = simTime;
+
+    this.homeCoordinator.update(
+      simDt,
+      simTime,
+      this.ballContext,
+      this.allAgentViews,
+      isOpenPlay,
+      this.matchSituation,
+    );
+    this.awayCoordinator.update(
+      simDt,
+      simTime,
+      this.ballContext,
+      this.allAgentViews,
+      isOpenPlay,
+      this.matchSituation,
+    );
+
+    // Drive #7 PlayerController: either as active human OR as AI teammate when switched away
+    let player7Pose: BallPoseInput = this.ballPoseInput;
+    if (isPrimaryHuman7) {
+      this.player.setAutopilotInput(activeHumanSteerOverride);
+      this.humanFallbackCarrierTimer = 0;
+    } else {
+      if (isCelebrating && scoringTeam) {
+        player7Pose = { kind: scoringTeam === 'home' ? 'celebrate' : 'disappointed', progress: 1 };
+      } else if (this.carrierKind === 'ai' && this.carrierAiId === HUMAN_AGENT_ID) {
+        player7Pose = { kind: 'holding', progress: 1 };
+        this.humanFallbackCarrierTimer += simDt;
+        const p7Snap = this.player.getSnapshot();
+        const activeSnap = this.getActiveHumanSnapshot();
+        this.player.setAutopilotInput(
+          this.computeTargetSteerAutopilot(
+            p7Snap,
+            THREE.MathUtils.clamp(p7Snap.x + 2.5, -9.5, 9.5),
+            THREE.MathUtils.clamp(p7Snap.z, -6.5, 6.5),
+            1.0,
+            activeSnap.x,
+            activeSnap.z,
+          ),
+        );
+        // After brief 1.5s settle, automatically outlet pass cleanly to active human teammate
+        if (this.humanFallbackCarrierTimer >= 1.5 && isOpenPlay) {
+          this.humanFallbackCarrierTimer = 0;
+          this.ballAttachment.detachToWorld(_releaseOrigin);
+          this.carrierKind = 'none';
+          this.carrierAiId = null;
+          this.carrierTeam = 'none';
+          this.lastThrowerId = HUMAN_AGENT_ID;
+          this.lastThrowTime = simTime;
+          this.intendedReceiverId = this.activeHumanId;
+          this.lastPassTime = simTime;
+          this.homeCoordinator.recordPass(HUMAN_AGENT_ID, this.activeHumanId, simTime);
+          const dx = activeSnap.x + activeSnap.vx * 0.35 - _releaseOrigin.x;
+          const dz = activeSnap.z + activeSnap.vz * 0.35 - _releaseOrigin.z;
+          const dist = Math.max(0.5, Math.hypot(dx, dz));
+          const speed = THREE.MathUtils.clamp(dist * 1.15, 5.2, 8.8);
+          const flightTime = THREE.MathUtils.clamp(dist / speed, 0.35, 1.3);
+          const vy = THREE.MathUtils.clamp(
+            (0.35 - _releaseOrigin.y + 0.5 * 9.81 * flightTime * flightTime) / flightTime,
+            2.2,
+            5.8,
+          );
+          _launchVel.set((dx / dist) * speed, vy, (dz / dist) * speed);
+          const waveY = this.getWaveHeightFn(_releaseOrigin.x, _releaseOrigin.z);
+          this.ballPhysics.launch(
+            _releaseOrigin,
+            _launchVel,
+            -(dz / dist) * PassingAnimation.LAUNCH_BACKSPIN,
+            0.35,
+            (dx / dist) * PassingAnimation.LAUNCH_BACKSPIN,
+            waveY,
+          );
+          this.soundEngine.playSplash(0.36);
+        }
+      } else {
+        this.humanFallbackCarrierTimer = 0;
+        player7Pose = { kind: 'none', progress: 0 };
+        const p7Order = this.homeCoordinator.getOrder(HUMAN_AGENT_ID);
+        if (isLineupPhase) {
+          this.player.setAutopilotInput(this.computeHumanLineupAutopilot(prevPlayer7Snap));
+        } else if (p7Order) {
+          this.player.setAutopilotInput(
+            this.computeTargetSteerAutopilot(
+              prevPlayer7Snap,
+              p7Order.targetX,
+              p7Order.targetZ,
+              p7Order.arriveRadius,
+              p7Order.faceX,
+              p7Order.faceZ,
+            ),
+          );
+        } else {
+          this.player.setAutopilotInput(null);
+        }
+      }
+    }
+
+    this.player.update(
       simDt,
       elapsedSeconds,
       this.getWaveHeightFn,
-      this.ballPoseInput,
+      player7Pose,
+      isPrimaryHuman7,
     );
     this.player.group.updateMatrixWorld(true);
+
+    // Update all 13 AIPlayerControllers (yielding humanOverride to whichever Home field player is activeHumanId)
+    const activeHumanUserInput = activeHumanSteerOverride ?? this.player.getUserSwimInput();
+    for (let i = 0; i < this.aiPlayers.length; i++) {
+      const ai = this.aiPlayers[i];
+      const isSwitchedHuman = !isPrimaryHuman7 && ai.entry.id === this.activeHumanId;
+      const coordinator = ai.entry.team === 'home' ? this.homeCoordinator : this.awayCoordinator;
+      let kickoffOverride: AIKickoffOverride | null = null;
+      const restartTeam = this.latestMatchSnap.restartPossessionTeam;
+
+      if (!isSwitchedHuman && isLineupPhase) {
+        computeKickoffLineupAnchor(ai.entry.position, ai.entry.team, _kickoffAnchor);
+        if (
+          this.latestMatchSnap.isPostGoalRestart &&
+          restartTeam === ai.entry.team &&
+          ai.entry.position === 'center_forward'
+        ) {
+          _kickoffAnchor.x = restartTeam === 'home' ? -1.85 : 1.85;
+          _kickoffAnchor.z = 0;
+        }
+        _kickoffOverrideScratch.mode = 'lineup';
+        _kickoffOverrideScratch.targetX = _kickoffAnchor.x;
+        _kickoffOverrideScratch.targetZ = _kickoffAnchor.z;
+        _kickoffOverrideScratch.faceX = 0;
+        _kickoffOverrideScratch.faceZ = 0;
+        kickoffOverride = _kickoffOverrideScratch;
+      } else if (
+        !isSwitchedHuman &&
+        isKickoffSprint &&
+        this.carrierKind === 'none' &&
+        (ai.entry.id === 'home_cf_6' || ai.entry.id === 'away_cf_6')
+      ) {
+        _kickoffOverrideScratch.mode = 'sprint_ball';
+        _kickoffOverrideScratch.targetX = this.ballPhysics.position.x;
+        _kickoffOverrideScratch.targetZ = this.ballPhysics.position.z;
+        _kickoffOverrideScratch.faceX = this.ballPhysics.position.x;
+        _kickoffOverrideScratch.faceZ = this.ballPhysics.position.z;
+        kickoffOverride = _kickoffOverrideScratch;
+      }
+
+      const aiCelebrationPose =
+        isCelebrating && scoringTeam
+          ? ai.entry.team === scoringTeam
+            ? 'celebrate'
+            : 'disappointed'
+          : null;
+
+      ai.update(
+        simDt,
+        simTime,
+        this.ballContext,
+        this.allAgentViews,
+        coordinator,
+        this.getWaveHeightFn,
+        this.aiCallbacks,
+        isOpenPlay,
+        kickoffOverride,
+        aiCelebrationPose,
+        isSwitchedHuman ? { input: activeHumanUserInput, ballPose: this.ballPoseInput } : null,
+      );
+    }
+
+    const activePlayerSnap = this.getActiveHumanSnapshot();
+    const activeHandSocket = this.getActiveHumanHandSocket();
 
     let humanAttachedThisFrame = false;
     if (pendingPickupAttach && this.carrierKind === 'none') {
@@ -1472,25 +1832,32 @@ export class ArenaScene {
         0.42,
       );
       this.soundEngine.playSplash(0.5);
-      this.ballAttachment.attach();
+      this.ballAttachment.attachTo(activeHandSocket);
     }
 
     // -------------------------------------------------------------------------
     // PHASE 12: PHYSICAL BALL DISLODGING, DEFENSIVE CONTACT & RECOVERY SYSTEM
     // -------------------------------------------------------------------------
-    this.player.getRightHandSocket().updateWorldMatrix(true, false);
-    _stealerHandWorldPos.setFromMatrixPosition(this.player.getRightHandSocket().matrixWorld);
+    activeHandSocket.updateWorldMatrix(true, false);
+    _stealerHandWorldPos.setFromMatrixPosition(activeHandSocket.matrixWorld);
 
     let carrierX: number | null = null;
     let carrierZ: number | null = null;
     let carrierYaw: number | null = null;
     if (this.carrierKind === 'ai' && this.carrierAiId) {
-      const oppCarrier = this.aiMap.get(this.carrierAiId);
-      if (oppCarrier) {
-        const oppView = oppCarrier.syncAgentView();
-        carrierX = oppView.x;
-        carrierZ = oppView.z;
-        carrierYaw = oppView.yaw;
+      if (this.carrierAiId === HUMAN_AGENT_ID) {
+        const hv = this.player.getSnapshot();
+        carrierX = hv.x;
+        carrierZ = hv.z;
+        carrierYaw = hv.yaw;
+      } else {
+        const oppCarrier = this.aiMap.get(this.carrierAiId);
+        if (oppCarrier) {
+          const oppView = oppCarrier.syncAgentView();
+          carrierX = oppView.x;
+          carrierZ = oppView.z;
+          carrierYaw = oppView.yaw;
+        }
       }
     }
 
@@ -1509,11 +1876,11 @@ export class ArenaScene {
       ballX: _ballWorldPos.x,
       ballY: _ballWorldPos.y,
       ballZ: _ballWorldPos.z,
-      stealerX: playerSnap.x,
-      stealerZ: playerSnap.z,
-      stealerYaw: playerSnap.yaw,
-      stealerVx: playerSnap.vx,
-      stealerVz: playerSnap.vz,
+      stealerX: activePlayerSnap.x,
+      stealerZ: activePlayerSnap.z,
+      stealerYaw: activePlayerSnap.yaw,
+      stealerVx: activePlayerSnap.vx,
+      stealerVz: activePlayerSnap.vz,
       stealerHandWorld: _stealerHandWorldPos,
       ballWorld: _ballWorldPos,
       carrierX,
@@ -1529,22 +1896,34 @@ export class ArenaScene {
     this.lastStealProgress = stealRes.stateProgress;
 
     if (stealRes.targetCarrierId && this.stealSystem.isAttemptInFlight()) {
-      this.aiMap.get(stealRes.targetCarrierId)?.notifyStealThreat(playerSnap.x, playerSnap.z);
+      this.aiMap.get(stealRes.targetCarrierId)?.notifyStealThreat(activePlayerSnap.x, activePlayerSnap.z);
     }
 
     if (stealRes.justJumped) {
       if (carrierX !== null && carrierZ !== null) {
-        const gap = Math.hypot(carrierX - playerSnap.x, carrierZ - playerSnap.z);
+        const gap = Math.hypot(carrierX - activePlayerSnap.x, carrierZ - activePlayerSnap.z);
         if (gap > 1.38) {
-          this.player.applyStealImpulse(STEAL_CONFIG.approachBurstSpeed);
+          if (isPrimaryHuman7) {
+            this.player.applyStealImpulse(STEAL_CONFIG.approachBurstSpeed);
+          } else {
+            activeHumanAi?.applyStealImpulse(STEAL_CONFIG.approachBurstSpeed);
+          }
         }
       }
-      this.player.emitStealSplash(0.92);
+      if (isPrimaryHuman7) {
+        this.player.emitStealSplash(0.92);
+      } else {
+        activeHumanAi?.emitStealSplash(0.92);
+      }
       this.soundEngine.playSplash(0.74);
     }
 
     if (stealRes.justLandedInWater) {
-      this.player.emitStealSplash(0.65);
+      if (isPrimaryHuman7) {
+        this.player.emitStealSplash(0.65);
+      } else {
+        activeHumanAi?.emitStealSplash(0.65);
+      }
       this.soundEngine.playSplash(0.45);
     }
 
@@ -1553,7 +1932,6 @@ export class ArenaScene {
     }
 
     if (stealRes.foulTriggered) {
-      // Non-destructive official foul call: whistle + referee arm signal + HUD call (NO player removal!)
       this.matchFlow.triggerDefensiveFoul('home', stealRes.foulTriggered);
       this.reportMatchStatusIfChanged();
     }
@@ -1561,7 +1939,6 @@ export class ArenaScene {
     if (stealRes.justDislodged && stealRes.dislodgedCarrierId) {
       const victim = this.aiMap.get(stealRes.dislodgedCarrierId);
       if (victim && this.carrierKind === 'ai' && this.carrierAiId === stealRes.dislodgedCarrierId) {
-        // Detach strictly at exact world position of opponent's hand socket (never attach to stealer!)
         this.ballAttachment.detachToWorld(_releaseOrigin);
         victim.triggerDislodgedReaction(
           STEAL_CONFIG.opponentRecoilSeconds,
@@ -1585,7 +1962,6 @@ export class ArenaScene {
         this.ballInteraction.triggerSplash(_releaseOrigin.x, _releaseOrigin.z, waveY, 0.58);
         this.soundEngine.playSplash(0.65);
 
-        // Immediately notify both teams that the ball is loose (1 interceptor per team)
         this.homeCoordinator.invalidateDecisions(true);
         this.awayCoordinator.invalidateDecisions(true);
       }
@@ -1597,7 +1973,6 @@ export class ArenaScene {
       this.ballState === 'loose' &&
       !this.pickupAnim.isActive()
     ) {
-      // Begin realistic deliberate post-steal pickup animation (reach -> grasp -> lift)
       this.pendingPickupAiId = null;
       this.shotCharge = 0;
       this.ballState = 'pickup';
@@ -1609,27 +1984,28 @@ export class ArenaScene {
       this.ballAttachment.detachToWorld(_releaseOrigin);
       this.carrierKind = 'none';
       this.carrierTeam = 'none';
-      this.lastThrowerId = HUMAN_AGENT_ID;
-      this.lastThrowTime = elapsedSeconds;
+      this.lastThrowerId = this.activeHumanId;
+      this.lastThrowTime = simTime;
       this.lastShotTeam = 'home';
-      this.lastShotLabel = `You (#7 ${POSITION_SHORT_LABELS[HUMAN_ROSTER_ENTRY.position]})`;
-      const fwd = this.player.getForwardVector(_forwardDir);
+      const entry = this.getActiveRosterLabelEntry();
+      this.lastShotLabel = `You (#${entry.capNumber} ${POSITION_SHORT_LABELS[entry.position]})`;
+      _forwardDir.set(Math.sin(activePlayerSnap.yaw), 0, Math.cos(activePlayerSnap.yaw));
       const launchParams = computeShotLaunchParams(this.shootingAnim.getLaunchPower());
       _launchVel.set(
-        fwd.x * launchParams.speed + playerSnap.vx * 0.45,
+        _forwardDir.x * launchParams.speed + activePlayerSnap.vx * 0.45,
         launchParams.lift,
-        fwd.z * launchParams.speed + playerSnap.vz * 0.45,
+        _forwardDir.z * launchParams.speed + activePlayerSnap.vz * 0.45,
       );
-      const estTargetZ = THREE.MathUtils.clamp(_releaseOrigin.z + fwd.z * 2.5, -1.6, 1.6);
+      const estTargetZ = THREE.MathUtils.clamp(_releaseOrigin.z + _forwardDir.z * 2.5, -1.6, 1.6);
       const estTargetY = THREE.MathUtils.clamp(launchParams.lift * 0.24, 0.25, 0.95);
       this.awayCoordinator.observeOpponentShot(_releaseOrigin.x, _releaseOrigin.z, estTargetY, estTargetZ);
       const waveY = this.getWaveHeightFn(_releaseOrigin.x, _releaseOrigin.z);
       this.ballPhysics.launch(
         _releaseOrigin,
         _launchVel,
-        -fwd.z * launchParams.backspin,
+        -_forwardDir.z * launchParams.backspin,
         0.6,
-        fwd.x * launchParams.backspin,
+        _forwardDir.x * launchParams.backspin,
         waveY,
       );
       this.soundEngine.playSplash(0.68);
@@ -1639,143 +2015,53 @@ export class ArenaScene {
       this.ballAttachment.detachToWorld(_releaseOrigin);
       this.carrierKind = 'none';
       this.carrierTeam = 'none';
-      this.lastThrowerId = HUMAN_AGENT_ID;
-      this.lastThrowTime = elapsedSeconds;
-      const fwd = this.player.getForwardVector(_forwardDir);
+      this.lastThrowerId = this.activeHumanId;
+      this.lastThrowTime = simTime;
+      _forwardDir.set(Math.sin(activePlayerSnap.yaw), 0, Math.cos(activePlayerSnap.yaw));
       let likelyReceiverId: string | null = null;
       let bestAlign = 0.72;
-      for (let i = 0; i < this.aiPlayers.length; i++) {
-        const mate = this.aiPlayers[i];
-        if (mate.entry.team !== 'home' || mate.entry.isGoalkeeper) continue;
-        const mv = mate.syncAgentView();
-        const dx = mv.x - _releaseOrigin.x;
-        const dz = mv.z - _releaseOrigin.z;
+      for (let i = 0; i < this.allAgentViews.length; i++) {
+        const mate = this.allAgentViews[i];
+        if (mate.team !== 'home' || mate.isGoalkeeper || mate.id === this.activeHumanId) continue;
+        const dx = mate.x - _releaseOrigin.x;
+        const dz = mate.z - _releaseOrigin.z;
         const d = Math.hypot(dx, dz);
         if (d < 1.5 || d > 13.5) continue;
-        const dot = (fwd.x * dx + fwd.z * dz) / d;
+        const dot = (_forwardDir.x * dx + _forwardDir.z * dz) / d;
         if (dot > bestAlign) {
           bestAlign = dot;
-          likelyReceiverId = mv.id;
+          likelyReceiverId = mate.id;
         }
       }
       if (likelyReceiverId) {
-        this.awayCoordinator.observeOpponentPass(HUMAN_AGENT_ID, likelyReceiverId);
+        this.intendedReceiverId = likelyReceiverId;
+        this.lastPassTime = simTime;
+        this.homeCoordinator.recordPass(this.activeHumanId, likelyReceiverId, simTime);
+        this.awayCoordinator.observeOpponentPass(this.activeHumanId, likelyReceiverId);
       }
       _launchVel.set(
-        fwd.x * PassingAnimation.LAUNCH_SPEED + playerSnap.vx * 0.35,
+        _forwardDir.x * PassingAnimation.LAUNCH_SPEED + activePlayerSnap.vx * 0.35,
         PassingAnimation.LAUNCH_LIFT,
-        fwd.z * PassingAnimation.LAUNCH_SPEED + playerSnap.vz * 0.35,
+        _forwardDir.z * PassingAnimation.LAUNCH_SPEED + activePlayerSnap.vz * 0.35,
       );
       const waveY = this.getWaveHeightFn(_releaseOrigin.x, _releaseOrigin.z);
       this.ballPhysics.launch(
         _releaseOrigin,
         _launchVel,
-        -fwd.z * PassingAnimation.LAUNCH_BACKSPIN,
+        -_forwardDir.z * PassingAnimation.LAUNCH_BACKSPIN,
         0.35,
-        fwd.x * PassingAnimation.LAUNCH_BACKSPIN,
+        _forwardDir.x * PassingAnimation.LAUNCH_BACKSPIN,
         waveY,
       );
       this.soundEngine.playSplash(0.36);
     }
 
     // -------------------------------------------------------------------------
-    // COORDINATED TEAM AI UPDATE (Two 7-player teams in 3-3 formation + Tactical AI 2.0)
-    // -------------------------------------------------------------------------
-    if (this.ballAttachment.isAttached()) {
-      this.ballAttachment.getHandWorldPosition(_handWorldPos);
-      this.ballPhysics.syncHeldPosition(_handWorldPos);
-    }
-    this.syncBallContext(elapsedSeconds);
-    this.matchSituation.period = this.latestMatchSnap.period;
-    this.matchSituation.clockSeconds = this.latestMatchSnap.clockSeconds;
-    this.matchSituation.scoreHome = this.latestMatchSnap.scoreHome;
-    this.matchSituation.scoreAway = this.latestMatchSnap.scoreAway;
-    this.matchSituation.isLivePlay = isOpenPlay;
-    this.matchSituation.isStoppage = !isOpenPlay || isPaused;
-    this.matchSituation.isRestart = this.latestMatchSnap.isPostGoalRestart || mState === 'KICKOFF';
-    this.matchSituation.foulCallActive = this.latestMatchSnap.foulCallActive;
-    this.matchSituation.foulTeam = this.latestMatchSnap.foulTeam;
-    this.matchSituation.elapsedSeconds = elapsedSeconds;
-
-    this.homeCoordinator.update(
-      simDt,
-      elapsedSeconds,
-      this.ballContext,
-      this.allAgentViews,
-      isOpenPlay,
-      this.matchSituation,
-    );
-    this.awayCoordinator.update(
-      simDt,
-      elapsedSeconds,
-      this.ballContext,
-      this.allAgentViews,
-      isOpenPlay,
-      this.matchSituation,
-    );
-
-    for (let i = 0; i < this.aiPlayers.length; i++) {
-      const ai = this.aiPlayers[i];
-      const coordinator = ai.entry.team === 'home' ? this.homeCoordinator : this.awayCoordinator;
-      let kickoffOverride: AIKickoffOverride | null = null;
-      const restartTeam = this.latestMatchSnap.restartPossessionTeam;
-
-      if (isLineupPhase) {
-        computeKickoffLineupAnchor(ai.entry.position, ai.entry.team, _kickoffAnchor);
-        // Post-goal restart: conceding team's center forward positions near center to receive restart ball
-        if (
-          this.latestMatchSnap.isPostGoalRestart &&
-          restartTeam === ai.entry.team &&
-          ai.entry.position === 'center_forward'
-        ) {
-          _kickoffAnchor.x = restartTeam === 'home' ? -1.85 : 1.85;
-          _kickoffAnchor.z = 0;
-        }
-        _kickoffOverrideScratch.mode = 'lineup';
-        _kickoffOverrideScratch.targetX = _kickoffAnchor.x;
-        _kickoffOverrideScratch.targetZ = _kickoffAnchor.z;
-        _kickoffOverrideScratch.faceX = 0;
-        _kickoffOverrideScratch.faceZ = 0;
-        kickoffOverride = _kickoffOverrideScratch;
-      } else if (
-        isKickoffSprint &&
-        this.carrierKind === 'none' &&
-        (ai.entry.id === 'home_cf_6' || ai.entry.id === 'away_cf_6')
-      ) {
-        _kickoffOverrideScratch.mode = 'sprint_ball';
-        _kickoffOverrideScratch.targetX = this.ballPhysics.position.x;
-        _kickoffOverrideScratch.targetZ = this.ballPhysics.position.z;
-        _kickoffOverrideScratch.faceX = this.ballPhysics.position.x;
-        _kickoffOverrideScratch.faceZ = this.ballPhysics.position.z;
-        kickoffOverride = _kickoffOverrideScratch;
-      }
-
-      const aiCelebrationPose =
-        isCelebrating && scoringTeam
-          ? ai.entry.team === scoringTeam
-            ? 'celebrate'
-            : 'disappointed'
-          : null;
-
-      ai.update(
-        simDt,
-        elapsedSeconds,
-        this.ballContext,
-        this.allAgentViews,
-        coordinator,
-        this.getWaveHeightFn,
-        this.aiCallbacks,
-        isOpenPlay,
-        kickoffOverride,
-        aiCelebrationPose,
-      );
-    }
-
-    // -------------------------------------------------------------------------
     // PLAYER-TO-PLAYER COLLISION RESOLUTION (Zero overlapping athletes)
     // -------------------------------------------------------------------------
-    this.humanAgentView.x = playerSnap.x;
-    this.humanAgentView.z = playerSnap.z;
+    const postUpdateP7 = this.player.getSnapshot();
+    this.humanAgentView.x = postUpdateP7.x;
+    this.humanAgentView.z = postUpdateP7.z;
     for (let i = 0; i < this.aiPlayers.length; i++) {
       this.aiPlayers[i].syncAgentView();
     }
@@ -1849,7 +2135,7 @@ export class ArenaScene {
       simDt,
     );
 
-    const postCollisionSnap = this.player.getSnapshot();
+    const postCollisionSnap = this.getActiveHumanSnapshot();
     this.waterSurface.setPlayerWake(
       postCollisionSnap.x,
       postCollisionSnap.z,
@@ -1858,8 +2144,8 @@ export class ArenaScene {
       postCollisionSnap.disturbance,
     );
 
-    // Sync live stadium scoreboard canvas texture at <= 1Hz on clock/score/status changes
-    const sbClock = Math.max(0, Math.floor(this.latestMatchSnap.clockSeconds));
+    // Sync live stadium scoreboard canvas texture at <= 1Hz on clock/score/status changes (matches HUD ceil rounding)
+    const sbClock = Math.max(0, Math.ceil(this.latestMatchSnap.clockSeconds));
     const sbStatus =
       this.latestMatchSnap.state === 'MATCH_ENDED'
         ? 'FULL TIME'
@@ -1895,8 +2181,8 @@ export class ArenaScene {
       const lodRadiusSq = q === 'low' ? 0 : q === 'medium' ? 144 : q === 'high' ? 400 : 1225;
       const cx = cameraPosition.x;
       const cz = cameraPosition.z;
-      const pDx = postCollisionSnap.x - cx;
-      const pDz = postCollisionSnap.z - cz;
+      const pDx = postUpdateP7.x - cx;
+      const pDz = postUpdateP7.z - cz;
       this.player.setDetailLOD(pDx * pDx + pDz * pDz <= lodRadiusSq);
       for (let i = 0; i < this.aiPlayers.length; i++) {
         const ai = this.aiPlayers[i];

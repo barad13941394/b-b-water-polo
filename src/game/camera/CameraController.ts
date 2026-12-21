@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import type { CameraPresetId } from '../config/SettingsConfig';
+import type { CameraPresetId, GameSettings } from '../config/SettingsConfig';
 
 export interface CameraPresetSpec {
   id: CameraPresetId;
@@ -8,6 +8,16 @@ export interface CameraPresetSpec {
   position: [number, number, number];
   target: [number, number, number];
   fov: number;
+}
+
+export interface CameraCustomizationConfig {
+  sensitivity: number;
+  distance: number;
+  height: number;
+  smoothing: number;
+  invertX: boolean;
+  invertY: boolean;
+  autoFollow: boolean;
 }
 
 /**
@@ -71,6 +81,12 @@ export const CAMERA_PRESET_LIST: CameraPresetSpec[] = [
 // Reusable math scratchpad (zero GC in render loop)
 const _desiredPos = new THREE.Vector3();
 const _desiredTarget = new THREE.Vector3();
+const _offsetScratch = new THREE.Vector3();
+
+type OrbitControlsWithInternalRotate = OrbitControls & {
+  _rotateLeft?: (angle: number) => void;
+  _rotateUp?: (angle: number) => void;
+};
 
 export class CameraController {
   public readonly camera: THREE.PerspectiveCamera;
@@ -83,6 +99,9 @@ export class CameraController {
   private followX = -2.4;
   private followZ = 0.0;
   private followYaw = Math.PI / 2;
+  private prevTargetX = -2.4;
+  private prevTargetZ = 0.0;
+  private hasPrevFollowTarget = false;
   private followUserDragging = false;
   private introActive = false;
   private readonly introDesiredPos = new THREE.Vector3(16.5, 8.6, 14.8);
@@ -90,6 +109,16 @@ export class CameraController {
   private introDesiredFov = 50;
   private readonly isSoftwareGl: boolean;
   private readonly onPresetChanged?: (id: CameraPresetId) => void;
+
+  private config: CameraCustomizationConfig = {
+    sensitivity: 1.0,
+    distance: 5.2,
+    height: 2.7,
+    smoothing: 3.8,
+    invertX: false,
+    invertY: false,
+    autoFollow: true,
+  };
 
   constructor(
     container: HTMLElement,
@@ -114,7 +143,7 @@ export class CameraController {
     this.controls.dampingFactor = 0.06;
     this.controls.enablePan = true;
     this.controls.screenSpacePanning = false;
-    this.controls.minDistance = 4.2;
+    this.controls.minDistance = 3.2;
     this.controls.maxDistance = 28.0;
     this.controls.minPolarAngle = 0.14;
     this.controls.maxPolarAngle = Math.PI * 0.485;
@@ -123,6 +152,21 @@ export class CameraController {
       ONE: THREE.TOUCH.ROTATE,
       TWO: THREE.TOUCH.DOLLY_PAN,
     };
+
+    // Wrap OrbitControls internal rotation hooks for true per-axis X/Y inversion on mouse & touch
+    const internalControls = this.controls as OrbitControlsWithInternalRotate;
+    if (typeof internalControls._rotateLeft === 'function') {
+      const origLeft = internalControls._rotateLeft.bind(this.controls);
+      internalControls._rotateLeft = (angle: number) => {
+        origLeft(this.config.invertX ? -angle : angle);
+      };
+    }
+    if (typeof internalControls._rotateUp === 'function') {
+      const origUp = internalControls._rotateUp.bind(this.controls);
+      internalControls._rotateUp = (angle: number) => {
+        origUp(this.config.invertY ? -angle : angle);
+      };
+    }
 
     this.controls.addEventListener('start', () => {
       this.isTransitioning = false;
@@ -157,13 +201,44 @@ export class CameraController {
   }
 
   public setSensitivity(sensitivity: number): void {
-    this.controls.rotateSpeed = 0.65 * sensitivity;
-    this.controls.zoomSpeed = 0.85 * sensitivity;
-    this.controls.panSpeed = 0.75 * sensitivity;
+    const s = THREE.MathUtils.clamp(sensitivity, 0.4, 1.8);
+    this.config.sensitivity = s;
+    this.controls.rotateSpeed = 0.65 * s;
+    this.controls.zoomSpeed = 0.85 * s;
+    this.controls.panSpeed = 0.75 * s;
+  }
+
+  public applyCustomization(
+    settings: Pick<
+      GameSettings,
+      | 'cameraSensitivity'
+      | 'cameraDistance'
+      | 'cameraHeight'
+      | 'cameraSmoothing'
+      | 'cameraInvertX'
+      | 'cameraInvertY'
+      | 'cameraAutoFollow'
+    >,
+  ): void {
+    this.setSensitivity(settings.cameraSensitivity);
+    this.config.distance = THREE.MathUtils.clamp(settings.cameraDistance, 3.5, 9.0);
+    this.config.height = THREE.MathUtils.clamp(settings.cameraHeight, 1.6, 5.5);
+    this.config.smoothing = THREE.MathUtils.clamp(settings.cameraSmoothing, 1.5, 8.0);
+    this.config.invertX = Boolean(settings.cameraInvertX);
+    this.config.invertY = Boolean(settings.cameraInvertY);
+    this.config.autoFollow = Boolean(settings.cameraAutoFollow);
+  }
+
+  public getCustomization(): Readonly<CameraCustomizationConfig> {
+    return this.config;
   }
 
   public setPanEnabled(enabled: boolean): void {
     this.controls.enablePan = enabled;
+  }
+
+  public setInputEnabled(enabled: boolean): void {
+    this.controls.enabled = enabled;
   }
 
   public setIntroShot(
@@ -197,6 +272,7 @@ export class CameraController {
     if (!spec) return;
     this.introActive = false;
     this.activePreset = id;
+    this.hasPrevFollowTarget = false;
     this.onPresetChanged?.(id);
 
     if (instant) {
@@ -273,26 +349,57 @@ export class CameraController {
     }
 
     if (this.activePreset === 'follow') {
-      const backDist = 5.2;
-      const height = 2.7;
-      _desiredTarget.set(this.followX + Math.sin(this.followYaw) * 0.65, 0.25, this.followZ + Math.cos(this.followYaw) * 0.65);
+      const backDist = this.config.distance;
+      const height = this.config.height;
+      const lambda = this.isSoftwareGl ? Math.max(4.5, this.config.smoothing) : this.config.smoothing;
 
-      const lambda = this.isSoftwareGl ? 6.0 : 3.8;
+      _desiredTarget.set(
+        this.followX + (this.config.autoFollow ? Math.sin(this.followYaw) * 0.65 : 0),
+        0.25,
+        this.followZ + (this.config.autoFollow ? Math.cos(this.followYaw) * 0.65 : 0),
+      );
+
+      const prevTx = this.controls.target.x;
+      const prevTz = this.controls.target.z;
+
       this.controls.target.x = THREE.MathUtils.damp(this.controls.target.x, _desiredTarget.x, lambda, dt);
       this.controls.target.y = THREE.MathUtils.damp(this.controls.target.y, _desiredTarget.y, lambda, dt);
       this.controls.target.z = THREE.MathUtils.damp(this.controls.target.z, _desiredTarget.z, lambda, dt);
 
       if (!this.followUserDragging) {
-        _desiredPos.set(
-          this.followX - Math.sin(this.followYaw) * backDist,
-          height,
-          this.followZ - Math.cos(this.followYaw) * backDist,
-        );
-        _desiredPos.x = THREE.MathUtils.clamp(_desiredPos.x, -26.8, 26.8);
-        _desiredPos.z = THREE.MathUtils.clamp(_desiredPos.z, -19.8, 19.8);
-        this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _desiredPos.x, lambda * 0.72, dt);
-        this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _desiredPos.y, lambda * 0.72, dt);
-        this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _desiredPos.z, lambda * 0.72, dt);
+        if (this.config.autoFollow) {
+          _desiredPos.set(
+            this.followX - Math.sin(this.followYaw) * backDist,
+            height,
+            this.followZ - Math.cos(this.followYaw) * backDist,
+          );
+          _desiredPos.x = THREE.MathUtils.clamp(_desiredPos.x, -26.8, 26.8);
+          _desiredPos.z = THREE.MathUtils.clamp(_desiredPos.z, -19.8, 19.8);
+          _desiredPos.y = THREE.MathUtils.clamp(_desiredPos.y, 0.85, 13.4);
+          this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _desiredPos.x, lambda * 0.72, dt);
+          this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _desiredPos.y, lambda * 0.72, dt);
+          this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _desiredPos.z, lambda * 0.72, dt);
+        } else {
+          // Manual-orbit follow: translate camera smoothly with the athlete while preserving user's chosen azimuth
+          if (this.hasPrevFollowTarget) {
+            this.camera.position.x += this.controls.target.x - prevTx;
+            this.camera.position.z += this.controls.target.z - prevTz;
+          }
+          _offsetScratch.subVectors(this.camera.position, this.controls.target);
+          const horizLen = Math.hypot(_offsetScratch.x, _offsetScratch.z);
+          if (horizLen > 0.1) {
+            const targetScale = backDist / horizLen;
+            _desiredPos.set(
+              this.controls.target.x + THREE.MathUtils.damp(_offsetScratch.x, _offsetScratch.x * targetScale, lambda * 0.65, dt),
+              THREE.MathUtils.damp(this.camera.position.y, height, lambda * 0.65, dt),
+              this.controls.target.z + THREE.MathUtils.damp(_offsetScratch.z, _offsetScratch.z * targetScale, lambda * 0.65, dt),
+            );
+            this.camera.position.copy(_desiredPos);
+          }
+          this.prevTargetX = this.controls.target.x;
+          this.prevTargetZ = this.controls.target.z;
+          this.hasPrevFollowTarget = true;
+        }
       }
 
       const targetFov = this.getResponsiveFov(50);
@@ -301,6 +408,9 @@ export class CameraController {
         this.camera.updateProjectionMatrix();
       }
       this.controls.update();
+      this.camera.position.x = THREE.MathUtils.clamp(this.camera.position.x, -27.5, 27.5);
+      this.camera.position.z = THREE.MathUtils.clamp(this.camera.position.z, -20.5, 20.5);
+      this.camera.position.y = THREE.MathUtils.clamp(this.camera.position.y, 0.85, 13.4);
       return;
     }
 

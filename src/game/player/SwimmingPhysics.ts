@@ -10,6 +10,8 @@ export interface SwimInput {
   turn: number;
   /** Momentary/active request to return smoothly to treading water */
   tread: boolean;
+  /** Optional sprint effort when swimming forward */
+  sprint?: boolean;
 }
 
 export interface SwimPhysicsSnapshot {
@@ -137,6 +139,8 @@ export class SwimmingPhysics {
     const hasForward = Math.abs(input.forward) > 0.05;
     const hasTurn = Math.abs(input.turn) > 0.05;
 
+    const isSprinting = Boolean(input.sprint) && input.forward > 0.1 && !input.tread;
+
     if (input.tread) {
       // Smoothly brake momentum and enter active treading stance
       this.treadingHoldTimer = 3.2;
@@ -146,9 +150,12 @@ export class SwimmingPhysics {
     } else {
       // Linear propulsion with natural water drag
       if (hasForward) {
+        const sprintBoost = isSprinting ? 1.32 : 1.0;
         const targetSpeed =
-          input.forward > 0 ? input.forward * this.maxForwardSpeed : input.forward * MAX_BACKWARD_SPEED;
-        const accelRate = input.forward > 0 ? FORWARD_ACCEL : BACKWARD_ACCEL;
+          input.forward > 0
+            ? input.forward * this.maxForwardSpeed * sprintBoost
+            : input.forward * MAX_BACKWARD_SPEED;
+        const accelRate = (input.forward > 0 ? FORWARD_ACCEL : BACKWARD_ACCEL) * (isSprinting ? 1.18 : 1.0);
         this.forwardSpeed = THREE.MathUtils.damp(this.forwardSpeed, targetSpeed, accelRate * 0.55, dt);
         this.idleTimer = 0;
         this.treadingHoldTimer = 0;
@@ -221,7 +228,7 @@ export class SwimmingPhysics {
 
     const disturbanceTarget =
       this.state === 'swimming'
-        ? THREE.MathUtils.clamp(0.45 + (absSpeed / this.maxForwardSpeed) * 0.55, 0.45, 1.0)
+        ? THREE.MathUtils.clamp(0.45 + (absSpeed / this.maxForwardSpeed) * 0.52 + (isSprinting ? 0.1 : 0), 0.45, 1.0)
         : this.state === 'turning'
           ? 0.52
           : this.state === 'treading'

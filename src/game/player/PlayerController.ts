@@ -10,18 +10,20 @@ export interface PlayerBallActionCallbacks {
   onPickupRequest?: () => void;
   onDropRequest?: () => void;
   onStealRequest?: () => void;
+  onSwitchPlayerRequest?: () => void;
 }
 
 export interface TouchInputState {
   forward: number;
   turn: number;
   tread: boolean;
+  sprint?: boolean;
 }
 
 const _forwardVec = new THREE.Vector3();
 
 /**
- * Coordinates the procedural 3D water polo athlete, keyboard/touch controls,
+ * Coordinates the procedural 3D water polo athlete (#7 DR), keyboard/touch controls,
  * swimming physics, continuous procedural animation, and water interaction ripples.
  */
 export class PlayerController {
@@ -32,6 +34,7 @@ export class PlayerController {
   private readonly waterInteraction: WaterInteraction;
 
   private controlsEnabled = false;
+  private modalInputLocked = false;
   private lastWaveY = 0;
   private readonly keys = {
     forward: false,
@@ -39,10 +42,12 @@ export class PlayerController {
     left: false,
     right: false,
     tread: false,
+    sprint: false,
   };
-  private touchInput: TouchInputState = { forward: 0, turn: 0, tread: false };
+  private touchInput: TouchInputState = { forward: 0, turn: 0, tread: false, sprint: false };
   private autopilotInput: SwimInput | null = null;
-  private readonly combinedInput: SwimInput = { forward: 0, turn: 0, tread: false };
+  private readonly combinedInput: SwimInput = { forward: 0, turn: 0, tread: false, sprint: false };
+  private readonly userInputScratch: SwimInput = { forward: 0, turn: 0, tread: false, sprint: false };
 
   private readonly onKeyDownBound: (e: KeyboardEvent) => void;
   private readonly onKeyUpBound: (e: KeyboardEvent) => void;
@@ -85,7 +90,18 @@ export class PlayerController {
   }
 
   private handleKey(event: KeyboardEvent, isDown: boolean): void {
-    if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
+    if (
+      event.target instanceof HTMLInputElement ||
+      event.target instanceof HTMLTextAreaElement ||
+      event.target instanceof HTMLSelectElement
+    ) {
+      return;
+    }
+
+    if (this.modalInputLocked) {
+      if (!isDown) {
+        this.clearKeyboardInputs();
+      }
       return;
     }
 
@@ -105,6 +121,10 @@ export class PlayerController {
       case 'KeyD':
       case 'ArrowRight':
         this.keys.right = isDown;
+        break;
+      case 'ShiftLeft':
+      case 'ShiftRight':
+        this.keys.sprint = isDown;
         break;
       case 'Space':
         if (this.controlsEnabled) {
@@ -127,8 +147,31 @@ export class PlayerController {
           this.ballActions?.onStealRequest?.();
         }
         break;
+      case 'KeyQ':
+      case 'Tab':
+        if (isDown && !event.repeat && this.controlsEnabled) {
+          if (event.code === 'Tab') event.preventDefault();
+          this.ballActions?.onSwitchPlayerRequest?.();
+        }
+        break;
       default:
         break;
+    }
+  }
+
+  private clearKeyboardInputs(): void {
+    this.keys.forward = false;
+    this.keys.backward = false;
+    this.keys.left = false;
+    this.keys.right = false;
+    this.keys.tread = false;
+    this.keys.sprint = false;
+  }
+
+  public setModalInputLocked(locked: boolean): void {
+    this.modalInputLocked = locked;
+    if (locked) {
+      this.clearAllInputs();
     }
   }
 
@@ -142,7 +185,8 @@ export class PlayerController {
   public setTouchInput(input: TouchInputState): void {
     this.touchInput.forward = THREE.MathUtils.clamp(input.forward, -1, 1);
     this.touchInput.turn = THREE.MathUtils.clamp(input.turn, -1, 1);
-    this.touchInput.tread = input.tread;
+    this.touchInput.tread = Boolean(input.tread);
+    this.touchInput.sprint = Boolean(input.sprint);
   }
 
   public setAutopilotInput(input: SwimInput | null): void {
@@ -150,14 +194,29 @@ export class PlayerController {
   }
 
   public clearAllInputs(): void {
-    this.keys.forward = false;
-    this.keys.backward = false;
-    this.keys.left = false;
-    this.keys.right = false;
-    this.keys.tread = false;
+    this.clearKeyboardInputs();
     this.touchInput.forward = 0;
     this.touchInput.turn = 0;
     this.touchInput.tread = false;
+    this.touchInput.sprint = false;
+  }
+
+  public getUserSwimInput(out: SwimInput = this.userInputScratch): SwimInput {
+    if (!this.controlsEnabled || this.modalInputLocked) {
+      out.forward = 0;
+      out.turn = 0;
+      out.tread = true;
+      out.sprint = false;
+      return out;
+    }
+    const keyFwd = (this.keys.forward ? 1 : 0) - (this.keys.backward ? 1 : 0);
+    const keyTurn = (this.keys.left ? 1 : 0) - (this.keys.right ? 1 : 0);
+
+    out.forward = THREE.MathUtils.clamp(keyFwd + this.touchInput.forward, -1, 1);
+    out.turn = THREE.MathUtils.clamp(keyTurn + this.touchInput.turn, -1, 1);
+    out.tread = this.keys.tread || this.touchInput.tread;
+    out.sprint = this.keys.sprint || Boolean(this.touchInput.sprint);
+    return out;
   }
 
   public hasRecoveryCancelInput(): boolean {
@@ -178,23 +237,21 @@ export class PlayerController {
     elapsedSeconds: number,
     getWaveHeightAt: (x: number, z: number) => number,
     ballPose?: BallPoseInput,
+    overrideStateReport = true,
   ): SwimPhysicsSnapshot {
     if (this.autopilotInput) {
       this.combinedInput.forward = THREE.MathUtils.clamp(this.autopilotInput.forward, -1, 1);
       this.combinedInput.turn = THREE.MathUtils.clamp(this.autopilotInput.turn, -1, 1);
       this.combinedInput.tread = this.autopilotInput.tread;
-    } else if (this.controlsEnabled) {
-      const keyFwd = (this.keys.forward ? 1 : 0) - (this.keys.backward ? 1 : 0);
-      const keyTurn = (this.keys.left ? 1 : 0) - (this.keys.right ? 1 : 0);
-
-      this.combinedInput.forward = THREE.MathUtils.clamp(keyFwd + this.touchInput.forward, -1, 1);
-      this.combinedInput.turn = THREE.MathUtils.clamp(keyTurn + this.touchInput.turn, -1, 1);
-      this.combinedInput.tread = this.keys.tread || this.touchInput.tread;
+      this.combinedInput.sprint = Boolean(this.autopilotInput.sprint);
+    } else if (this.controlsEnabled && !this.modalInputLocked) {
+      this.getUserSwimInput(this.combinedInput);
     } else {
-      // On Main Menu: stay calmly treading water facing the center ball & arena
+      // On Main Menu or locked: stay calmly treading water
       this.combinedInput.forward = 0;
       this.combinedInput.turn = 0;
       this.combinedInput.tread = true;
+      this.combinedInput.sprint = false;
     }
 
     const snap = this.physics.update(deltaSeconds, this.combinedInput);
@@ -204,7 +261,7 @@ export class PlayerController {
     this.animation.update(this.model.joints, snap, waveY, deltaSeconds, ballPose);
     this.waterInteraction.update(snap, waveY, elapsedSeconds, deltaSeconds);
 
-    if (snap.state !== this.lastReportedState) {
+    if (overrideStateReport && snap.state !== this.lastReportedState) {
       this.lastReportedState = snap.state;
       this.onStateChanged?.(snap.state);
     }

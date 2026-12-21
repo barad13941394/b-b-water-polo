@@ -33,13 +33,19 @@ export function MatchEndModal({
 
   return (
     <div
-      className="fixed inset-0 z-30 flex items-center justify-center p-4 bg-[#040a11]/78"
+      className="fixed inset-0 z-30 flex items-center justify-center bg-[#040a11]/78"
+      style={{
+        paddingTop: 'max(0.75rem, var(--safe-top))',
+        paddingRight: 'max(0.75rem, var(--safe-right))',
+        paddingBottom: 'max(0.75rem, var(--safe-bottom))',
+        paddingLeft: 'max(0.75rem, var(--safe-left))',
+      }}
       role="dialog"
       aria-modal="true"
       aria-labelledby="full-time-title"
     >
       <div
-        className={`w-full max-w-md rounded-2xl bg-[#081523] border-2 ${accentBorder} shadow-2xl overflow-hidden text-center`}
+        className={`bb-modal-scroll w-full max-w-md max-h-[calc(100dvh-1.5rem)] overflow-y-auto rounded-2xl bg-[#081523] border-2 ${accentBorder} shadow-2xl text-center`}
       >
         <div className="px-6 pt-6 pb-4 border-b border-slate-700/70 bg-[#06101b]">
           <div className="inline-flex items-center justify-center gap-2 text-xs font-bold tracking-[0.2em] text-amber-300 uppercase">

@@ -194,7 +194,7 @@ export class PlayerAnimation {
     // Advance continuous phases (never reset on state transitions!)
     this.breathPhase += dt * 1.45;
     this.eggbeaterPhase += dt * (4.1 + turnW * 1.4);
-    const swimTempo = Math.max(0.55, Math.min(1.5, Math.abs(physics.forwardSpeed) / 1.85));
+    const swimTempo = Math.max(0.55, Math.min(1.85, Math.abs(physics.forwardSpeed) / 1.85));
     this.strokePhase += dt * (4.6 * swimTempo + 0.5);
     this.kickPhase += dt * (11.5 * swimTempo + 1.5);
 
