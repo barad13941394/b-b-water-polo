@@ -1,0 +1,6 @@
+{
+  "name": "B&B WATERPOLO",
+  "description": "Realistic 3D indoor 25m × 20m championship water polo game built with Three.js.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
